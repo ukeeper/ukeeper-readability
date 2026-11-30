@@ -185,6 +185,20 @@ func TestSuggestRule(t *testing.T) {
 		assert.Contains(t, client.CreateChatCompletionCalls()[0].Request.Messages[1].Content, "The text extracted now is reported as wrong")
 	})
 
+	t.Run("the current rule's selector is rejected when the rule has excludes", func(t *testing.T) {
+		ts := suggestServer(t, storyPage())
+		host, _ := url.Parse(ts.URL)
+		current := datastore.Rule{Domain: host.Host, Content: "div.copy", Excludes: []string{"p:last-child"}, Enabled: true}
+		client := &mocks.OpenAIClientMock{CreateChatCompletionFunc: sequence(jsonSelector("div.copy"), jsonSelector("div.copy p:first-child"))}
+		rules := rulesStore(current)
+
+		res, err := newSuggester(client, rules).SuggestRule(context.Background(), ts.URL+"/article")
+		require.NoError(t, err)
+		assert.Equal(t, "div.copy p:first-child", res.Selector)
+		require.Len(t, client.CreateChatCompletionCalls(), 2)
+		assert.Contains(t, client.CreateChatCompletionCalls()[1].Request.Messages[1].Content, "same text as the current result")
+	})
+
 	t.Run("all attempts rejected", func(t *testing.T) {
 		ts := suggestServer(t, storyPage())
 		client := &mocks.OpenAIClientMock{CreateChatCompletionFunc: answer(jsonSelector("div.nothing"))}

@@ -87,6 +87,10 @@ func (f *UReadability) SuggestRule(ctx context.Context, reqURL string) (*Suggest
 	}
 
 	current, _, _ := f.getContent(ctx, body, reqURL, rule)
+	var excludes []string // the current rule's excludes, so a suggestion is compared with the current text like for like
+	if rule != nil {
+		excludes = rule.Excludes
+	}
 	current = f.getText(current, "")
 	outline := pageOutline(doc.Nodes[0])
 	pageLen := visibleTextLen(findBody(doc.Nodes[0]))
@@ -101,13 +105,13 @@ func (f *UReadability) SuggestRule(ctx context.Context, reqURL string) (*Suggest
 		if err != nil {
 			return nil, err
 		}
-		if reason := f.checkSelector(body, selector, current, pageLen); reason != "" {
+		if reason := f.checkSelector(body, selector, excludes, current, pageLen); reason != "" {
 			log.Printf("[INFO] selector %q for %s rejected: %s", selector, reqURL, reason)
 			rejected = append(rejected, attempt{selector: selector, reason: reason})
 			continue
 		}
 
-		resp, err := f.parse(ctx, reqURL, body, rb, &datastore.Rule{Content: selector, Enabled: true})
+		resp, err := f.parse(ctx, reqURL, body, rb, &datastore.Rule{Content: selector, Excludes: excludes, Enabled: true})
 		if err != nil {
 			return nil, err
 		}
@@ -161,12 +165,13 @@ func (f *UReadability) askSelector(ctx context.Context, reqURL, current, outline
 	return strings.TrimSpace(answer.Selector), nil
 }
 
-// checkSelector applies the selector to the page and returns why it can't be the article, or "" when it can
-func (f *UReadability) checkSelector(body, selector, current string, pageLen int) string {
+// checkSelector applies the selector, minus excludes, to the page and returns why it can't be the article,
+// or "" when it can
+func (f *UReadability) checkSelector(body, selector string, excludes []string, current string, pageLen int) string {
 	if len(selector) > maxSelectorLen {
 		return "it is too long"
 	}
-	res, err := extractWithSelector(body, selector)
+	res, err := extractWithSelector(body, selector, excludes)
 	if err != nil || res == "" {
 		return "it matches nothing on the page"
 	}

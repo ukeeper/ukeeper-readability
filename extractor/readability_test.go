@@ -395,7 +395,7 @@ func TestGetContentCustom(t *testing.T) {
 
 	content, rich, err := lr.getContent(context.Background(), body, ts.URL+"/2015/09/25/poiezdka-s-apple-maps/", rule)
 	require.NoError(t, err)
-	want, err := extractWithSelector(body, rule.Content)
+	want, err := extractWithSelector(body, rule.Content, rule.Excludes)
 	require.NoError(t, err)
 	require.NotEmpty(t, want)
 	assert.Equal(t, want, content, "the rule's html, not the general parser's")
