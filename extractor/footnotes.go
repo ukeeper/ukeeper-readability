@@ -16,6 +16,11 @@ const substackAnchorMarker = `data-component-name="FootnoteAnchorToDOM"`
 // substackAnchorSelector matches Substack footnote references, the links from the text to the notes
 const substackAnchorSelector = `a[data-component-name="FootnoteAnchorToDOM"]`
 
+// hasSubstackFootnotes reports whether body is a Substack post with footnotes or footnote references
+func hasSubstackFootnotes(body string) bool {
+	return strings.Contains(body, substackFootnoteMarker) || strings.Contains(body, substackAnchorMarker)
+}
+
 // anchorPlaceholder is the empty element that stands in for a Substack footnote reference in the general parser
 const anchorPlaceholder = `<span id="ukeeper-anchor-%d"></span>`
 

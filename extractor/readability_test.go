@@ -70,7 +70,7 @@ func TestExtractURL(t *testing.T) {
 			url:            ts.URL + "/2015/11/26/vsiem-mirom-dlia-obshchiei-polzy/",
 			wantURL:        ts.URL + "/2015/11/26/vsiem-mirom-dlia-obshchiei-polzy/",
 			wantTitle:      "Всем миром для общей пользы • Umputun тут был",
-			wantContentLen: 9698,
+			wantContentLen: 9703,
 			wantErr:        false,
 		},
 		{
@@ -78,7 +78,7 @@ func TestExtractURL(t *testing.T) {
 			url:            ts.URL + "/IAvTHr",
 			wantURL:        ts.URL + "/2015/11/26/vsiem-mirom-dlia-obshchiei-polzy/",
 			wantTitle:      "Всем миром для общей пользы • Umputun тут был",
-			wantContentLen: 9698,
+			wantContentLen: 9703,
 			wantErr:        false,
 		},
 		{
@@ -164,7 +164,8 @@ func TestExtractGeneral(t *testing.T) {
 	assert.Equal(t, "2015-11-22 Нагло ходил в гости. Табличка на двери сработала на 50% Никогда нас школа не хвалила. Девочка осваивает новый прибор. Мое неприятие их логики. И разошлись по будкам … Отбиваюсь от опасных ...", a.Excerpt)
 	assert.Equal(t, "https://podcast.umputun.com/images/uwp/uwp369.jpg", a.Image)
 	assert.Equal(t, tsURL.Host, a.Domain)
-	assert.Len(t, a.AllLinks, 13)
+	assert.Len(t, a.AllLinks, 5)
+	assert.NotContains(t, a.AllLinks, "https://podcast.umputun.com/p/2015/10/25/podcast-368/", "links to other episodes are not the article")
 	assert.Contains(t, a.AllLinks, "https://podcast.umputun.com/media/ump_podcast369.mp3")
 	assert.Contains(t, a.AllLinks, "https://podcast.umputun.com/images/uwp/uwp369.jpg")
 	log.Printf("links=%v", a.AllLinks)
@@ -547,11 +548,25 @@ func TestGetContentWithoutSubstackFootnotes(t *testing.T) {
 			require.NoError(t, err)
 			content, rich, err := lr.getContent(context.Background(), string(data), "http://example.com/p", nil)
 			require.NoError(t, err)
-			wantContent, wantRich := parseWithLibrary(t, string(data))
-			assert.Equal(t, wantContent, content)
-			assert.Equal(t, wantRich, rich)
+			want, ok := readeckArticle(string(data), "http://example.com/p")
+			require.True(t, ok)
+			assert.Equal(t, want, content)
+			assert.Equal(t, want, rich)
 		})
 	}
+}
+
+func TestGetContentFallsBackToOlderParser(t *testing.T) {
+	// the article is hidden until a script shows it; readeck skips hidden elements and finds nothing
+	text := strings.Repeat("Words of the article, with commas, many of them. ", 20)
+	page := `<html><body><div style="visibility:hidden"><article><p>` + text + `</p></article></div></body></html>`
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	content, rich, err := lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	require.NoError(t, err)
+	wantContent, wantRich := parseWithLibrary(t, page)
+	assert.Equal(t, wantContent, content, "the older parser's content")
+	assert.Equal(t, wantRich, rich, "the older parser's rich content")
+	assert.Contains(t, content, "Words of the article")
 }
 
 func TestAppendSubstackFootnotes(t *testing.T) {
@@ -710,4 +725,116 @@ func TestParseLeadImage(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, ts.URL+"/body.png", rb.Image)
 	})
+}
+
+func TestParseGeneralKeepsUTF8(t *testing.T) {
+	// a utf-8 page with few non-ascii characters, which a charset guess on the bytes takes for windows-1252
+	page := `<html><head><meta charset="utf-8"><title>Town</title></head><body><article><p>` +
+		strings.Repeat("The council met on Tuesday to discuss the new library, the park and the roads near the school. ", 3) +
+		`The café is in the centre of the town.</p></article></body></html>`
+	f := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	rb, err := f.parse(context.Background(), "https://example.com/a", page, &Response{URL: "https://example.com/a"}, nil)
+	require.NoError(t, err)
+	assert.Contains(t, rb.Content, "The café is in the centre of the town.")
+	assert.Contains(t, rb.Rich, "The café is in the centre of the town.")
+}
+
+func TestParseGeneralResolvesSrcsetAndPoster(t *testing.T) {
+	text := strings.Repeat("Words of the article, with commas, many of them. ", 20)
+	page := `<html><body><article><p>` + text + `</p><img src="/a.png" srcset="/a.png 1x, /b.png 2x">` +
+		`<p>` + text + `</p><video src="/v.mp4" poster="/poster.webp"></video><p>` + text + `</p></article></body></html>`
+	f := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	// the page was reached by a redirect: links resolve against the final URL, not the requested one
+	rb, err := f.parse(context.Background(), "https://short.example/x", page, &Response{URL: "https://example.com/post/"}, nil)
+	require.NoError(t, err)
+	assert.Contains(t, rb.Rich, `srcset="https://example.com/a.png 1x, https://example.com/b.png 2x"`)
+	assert.Contains(t, rb.Rich, `poster="https://example.com/poster.webp"`)
+}
+
+func TestParseGeneralKeepsTitleWordsInBody(t *testing.T) {
+	text := strings.Repeat("Words of the article, with commas, many of them. ", 20)
+	page := `<html><head><title>IBM Bob</title></head><body><article><h2>Welcome to IBM Bob: your partner</h2><p>` +
+		text + `</p><p>` + text + `</p></article></body></html>`
+	f := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	rb, err := f.parse(context.Background(), "https://example.com/a", page, &Response{URL: "https://example.com/a"}, nil)
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(rb.Rich, readeckWrapper), "readeck gave the article")
+	assert.Contains(t, rb.Content, "Welcome to IBM Bob: your partner")
+	assert.True(t, strings.HasPrefix(rb.Excerpt, "Welcome to IBM Bob: your partner"), rb.Excerpt)
+}
+
+func TestGetContentHiddenArticleBehindPlaceholder(t *testing.T) {
+	// a streamed page: the article waits in a hidden block for a script, and only a one-letter placeholder shows
+	text := strings.Repeat("Words of the article, with commas, many of them. ", 20)
+	page := `<html><body><template id="B:0"></template><div style="opacity:0.001;position:absolute">x</div>` +
+		`<div hidden id="S:2"><article><p>` + text + `</p><p>` + text + `</p></article></div></body></html>`
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	content, rich, err := lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	require.NoError(t, err)
+	assert.Contains(t, content, "Words of the article")
+	assert.Contains(t, rich, "Words of the article")
+}
+
+func TestGetContentKeepsShortReadeckArticle(t *testing.T) {
+	page := `<html><body><nav><a href="/">Home</a></nav><article><p>One short note, and that is all.</p></article></body></html>`
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	content, rich, err := lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article: the older parser has no more text")
+	assert.Equal(t, rich, content)
+	assert.Contains(t, rich, "One short note, and that is all.")
+}
+
+func TestTextLen(t *testing.T) {
+	assert.Equal(t, 0, textLen(""))
+	assert.Equal(t, 7, textLen("<div>\n    <p>\n      one two\n    </p>\n    <br>\n</div>"), "markup whitespace counts as nothing")
+	assert.Equal(t, 7, textLen("<p>one</p><p>two</p>"), "text of two blocks with one space between")
+	assert.Equal(t, 4, textLen("<p>café</p>"), "characters, not bytes")
+}
+
+func TestGetContentShowsAriaHiddenParagraphs(t *testing.T) {
+	// the site hides most paragraphs from screen readers until a script runs; they are still the article
+	visible := strings.Repeat("The first paragraph is shown, with commas, many of them. ", 8)
+	hidden := strings.Repeat("A later paragraph waits for a script, with commas, many of them. ", 8)
+	page := `<html><body><article><p>` + visible + `</p><p aria-hidden="true" class="kiosq-b">` + hidden +
+		`</p><p aria-hidden="true" class="kiosq-b">` + hidden + `</p></article></body></html>`
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	_, rich, err := lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Contains(t, rich, "A later paragraph waits for a script")
+}
+
+func TestGetContentKeepsMediaParagraphs(t *testing.T) {
+	text := strings.Repeat("Words of the article, with commas, many of them. ", 10)
+	page := `<html><body><article><p>` + text + `</p><p><video src="https://example.com/a.mp4" controls><br>
+</video></p><p>` + text + `</p><p><audio src="https://example.com/a.mp3" controls>Your browser cannot play this.</audio></p><p>` + text +
+		`</p><div class="media"><figure><div class="frame"><video src="https://example.com/b.mp4"></video></div></figure></div><p>` +
+		text + `</p><p>Text with a clip <video src="https://example.com/c.mp4"></video> in the middle of it.</p></article></body></html>`
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	_, rich, err := lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Contains(t, rich, `src="https://example.com/a.mp4"`)
+	assert.Contains(t, rich, `src="https://example.com/a.mp3"`)
+	assert.Contains(t, rich, `src="https://example.com/b.mp4"`, "video in text-less divs")
+	assert.Contains(t, rich, "<p>Text with a clip", "a paragraph with text stays a paragraph")
+}
+
+func TestGetContentKeepsEmbeds(t *testing.T) {
+	text := strings.Repeat("Words of the article, with commas, many of them. ", 10)
+	page := `<html><body><article><p>` + text + `</p>` +
+		`<div class="embed"><div class="frame"><iframe src="//embeds.example.com/chart?id=1"></iframe></div></div><p>` + text +
+		`</p><figure><iframe src="/demos/game.html" aria-hidden="true" title="Game"></iframe><figcaption>The game</figcaption>` +
+		`</figure><p>` + text + `</p><section class="embed-widget embedWidget embed-widget--medium">` +
+		`<div class="embed-widget__use-presentation embed-widget__iframely-tiktok"><div><div class="iframely-tiktok iframely-app ` +
+		`iframely-embed"><div class="iframely-responsive"><iframe allowfullscreen src="//iframe.example.com/OUsXa7yp" ` +
+		`title="A clip"></iframe></div></div></div></div></section><p>` + text + `</p></article></body></html>`
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	_, rich, err := lr.getContent(context.Background(), page, "https://example.com/post/", nil)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Contains(t, rich, "embeds.example.com/chart?id=1", "an embed of a site readeck does not know, in text-less divs")
+	assert.Contains(t, rich, `src="/demos/game.html"`, "an embed hidden from screen readers, with a relative address")
+	assert.Contains(t, rich, "iframe.example.com/OUsXa7yp", "an embed in a section of text-less divs")
 }
