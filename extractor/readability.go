@@ -206,6 +206,21 @@ func extractWithSelector(body, selector string) (string, error) {
 func (f *UReadability) getContent(_ context.Context, body, reqURL string, rule *datastore.Rule) (content, rich string, err error) {
 	// general parser
 	genParser := func(body, _ string) (content, rich string, err error) {
+		parsed, anchors := hideSubstackFootnoteAnchors(body)
+		if len(anchors) > 0 {
+			// the page with placeholders is parsed in one pass: the parser's retries, for a short article,
+			// keep the references themselves, so a short article is parsed again from the page as it is
+			hidden, herr := readability.NewDocument(parsed)
+			if herr != nil {
+				return "", "", herr
+			}
+			retryLength := hidden.RetryLength
+			hidden.RetryLength = 0
+			content, rich = hidden.ContentWithHTML()
+			if len(strings.TrimSpace(content)) >= retryLength {
+				return content, appendSubstackFootnotes(body, restoreSubstackFootnoteAnchors(rich, anchors)), nil
+			}
+		}
 		doc, err := readability.NewDocument(body)
 		if err != nil {
 			return "", "", err
