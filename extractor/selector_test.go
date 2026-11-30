@@ -53,8 +53,7 @@ func TestGetContentCustomExcludes(t *testing.T) {
 	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
 	rule := &datastore.Rule{Content: ".post", Excludes: []string{".wp-embedded-content"}}
 
-	content, rich, err := lr.getContent(context.Background(), page, "https://techcrunch.com/post", rule)
-	require.NoError(t, err)
+	content, rich := lr.getContent(context.Background(), page, "https://techcrunch.com/post", rule)
 	assert.Equal(t, "<p>The article text.</p>", rich)
 	assert.Equal(t, rich, content)
 	assert.Equal(t, "The article text.", lr.getText(content, "Post"))
