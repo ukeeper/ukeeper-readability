@@ -18,7 +18,9 @@ import (
 	"github.com/go-pkgz/rest"
 	"github.com/go-pkgz/rest/logger"
 	"github.com/go-pkgz/routegroup"
+	"github.com/kennygrant/sanitize"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"golang.org/x/net/html"
 
 	"github.com/ukeeper/ukeeper-readability/datastore"
 	"github.com/ukeeper/ukeeper-readability/extractor"
@@ -39,6 +41,56 @@ type Server struct {
 
 	indexPage *template.Template
 	rulePage  *template.Template
+}
+
+// previewTags are the tags kept in the preview's rich content: the sanitizer defaults plus tables, figures and inline markup
+var previewTags = []string{"h1", "h2", "h3", "h4", "h5", "h6", "div", "span", "hr", "p", "br", "b", "i", "strong", "em",
+	"ol", "ul", "li", "a", "img", "pre", "code", "blockquote", "article", "section", "figure", "figcaption", "table",
+	"thead", "tbody", "tfoot", "tr", "th", "td", "sup", "sub", "u", "s", "small", "mark", "dl", "dt", "dd", "cite", "q"}
+
+// previewAttributes are the attributes kept in the preview's rich content: the sanitizer defaults plus table spans
+// and list numbering
+var previewAttributes = []string{"id", "class", "src", "href", "title", "alt", "name", "rel", "rowspan", "colspan",
+	"start", "value"}
+
+// previewHTML makes rich content safe to render in the admin preview. a custom rule returns the page's own markup,
+// scripts and event handlers included, so only whitelisted tags and attributes are kept; markup the sanitizer
+// can't parse is shown as escaped text
+func previewHTML(rich string) template.HTML {
+	clean, err := sanitize.HTMLAllowing(withoutHiddenMarkup(rich), previewTags, previewAttributes)
+	if err != nil {
+		log.Printf("[WARN] can't sanitize preview content, %v", err)
+		return template.HTML(template.HTMLEscapeString(rich)) //nolint:gosec // escaped above
+	}
+	return template.HTML(clean) //nolint:gosec // whitelisted tags and attributes only, no scripts or event handlers
+}
+
+// withoutHiddenMarkup drops <noscript> and <template> elements with their contents. A browser with scripts on
+// doesn't show them, and the sanitizer would print the markup inside them as text. Every other token is copied
+// as it is: parsing the fragment as a document would drop table rows selected without their table
+func withoutHiddenMarkup(rich string) string {
+	z := html.NewTokenizer(strings.NewReader(rich))
+	var b strings.Builder
+	depth := 0 // nesting of hidden elements around the current token
+	for {
+		tt := z.Next()
+		if tt == html.ErrorToken {
+			return b.String()
+		}
+		if tt == html.StartTagToken || tt == html.EndTagToken {
+			if name, _ := z.TagName(); string(name) == "noscript" || string(name) == "template" {
+				if tt == html.StartTagToken {
+					depth++
+				} else if depth > 0 {
+					depth--
+				}
+				continue
+			}
+		}
+		if depth == 0 {
+			_, _ = b.Write(z.Raw()) // strings.Builder never fails
+		}
+	}
 }
 
 // JSON is a map alias, just for convenience
@@ -325,7 +377,7 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// create a new type where Rich would be type template.HTML instead of string,
-	// to avoid escaping in the template
+	// so the sanitized markup renders in the template
 	type result struct {
 		Title   string
 		Excerpt string
@@ -340,8 +392,7 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 		results = append(results, result{
 			Title:   r.Title,
 			Excerpt: r.Excerpt,
-			//nolint:gosec // this content is escaped by Extractor, so it's safe to use it as is
-			Rich:    template.HTML(r.Rich),
+			Rich:    previewHTML(r.Rich),
 			Content: r.Content,
 			Summary: r.Summary,
 		})

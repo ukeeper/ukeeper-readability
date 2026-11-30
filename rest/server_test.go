@@ -773,6 +773,69 @@ func TestServer_PreviewSummaryIsEscaped(t *testing.T) {
 	assert.NotContains(t, string(b), "<script>alert(1)</script>")
 }
 
+func TestServer_PreviewRichIsSanitized(t *testing.T) {
+	ts, _ := startupT(t)
+	defer ts.Close()
+
+	tss := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<html><head><title>Hostile</title></head><body><article><p>Article text.</p>` +
+			`<script>alert(1)</script><img src="/pic.png" onerror="alert(2)"><a href="javascript:alert(3)">link</a>` +
+			`<p style="background:url(x)" onclick="alert(4)">styled</p><iframe src="/frame"></iframe>` +
+			`<table><tr><td rowspan="2">cell</td><td>b</td></tr><tr><td>c</td></tr></table>` +
+			`<figure><figcaption>caption</figcaption></figure>` +
+			`<img class="lazy" src="/placeholder.gif"><noscript><img src="/real.jpg" alt="pic"></noscript>` +
+			`<template><p>template text</p></template></article></body></html>`))
+	}))
+	defer tss.Close()
+
+	// a custom rule returns the page's own markup, unlike the general parser
+	resp, err := postFormUrlencoded(t, ts.URL+"/api/preview", "test_urls="+tss.URL+"/a&content=article")
+	require.NoError(t, err)
+	b, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(b))
+	body := string(b)
+
+	for _, bad := range []string{"<script>alert(1)", "onerror", "javascript:", "onclick", "style=", "<iframe"} {
+		assert.NotContains(t, body, bad)
+	}
+	assert.Contains(t, body, "<p>Article text.</p>")
+	assert.Contains(t, body, `<img src="`+tss.URL+`/pic.png"/>`)
+	assert.Contains(t, body, `<td rowspan="2">cell</td>`)
+
+	// the rich block alone: the plain-text fields carry the page's text, escaped
+	_, rich, ok := strings.Cut(body, "Полный контент с тегами:</div>")
+	require.True(t, ok)
+	rich, _, ok = strings.Cut(rich, "Текстовый контент:")
+	require.True(t, ok)
+	assert.NotContains(t, rich, "real.jpg", "noscript content is dropped, not shown as text")
+	assert.NotContains(t, rich, "template text")
+	assert.Contains(t, body, "<figcaption>caption</figcaption>")
+}
+
+func TestPreviewHTML(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "table rows selected without their table", in: `<tbody><tr><td rowspan="2">a</td><td>b</td></tr><tr><td>c</td></tr></tbody>`,
+			want: `<tbody><tr><td rowspan="2">a</td><td>b</td></tr><tr><td>c</td></tr></tbody>`},
+		{name: "list numbering kept", in: `<ol start="4"><li>Review</li><li value="9">Publish</li></ol>`,
+			want: `<ol start="4"><li>Review</li><li value="9">Publish</li></ol>`},
+		{name: "noscript dropped with its markup", in: `<p>a</p><noscript><img src="https://x/real.jpg"></noscript><p>b</p>`, want: `<p>a</p><p>b</p>`},
+		{name: "nested template dropped", in: `<p>a</p><template><div><template><p>x</p></template></div></template><p>b</p>`,
+			want: `<p>a</p><p>b</p>`},
+		{name: "script and handlers removed", in: `<p onclick="x()">a</p><script>alert(1)</script>`, want: `<p>a</p>`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, string(previewHTML(tt.in)))
+		})
+	}
+}
+
 func TestServer_ExtractWithSummary(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("<html><body><p>This is a test article.</p></body></html>"))
