@@ -50,7 +50,7 @@ Optional OpenAI flags, all in the `--openai.*` group: `api-key` / `OPENAI_API_KE
 2. Detect charset from Content-Type header and `<meta>` tags, convert to UTF-8
 3. Look up custom CSS selector rule from MongoDB by domain
 4. If rule found → extract via goquery CSS selector; if fails → fall back to general parser
-5. If no rule → use `go-readability` general parser
+5. If no rule → use `go-readability` general parser; on Substack pages the footnotes it drops, with their pictures, are appended to rich content under "Notes" (`extractor/footnotes.go`)
 6. Normalize relative links to absolute, extract images concurrently (pick largest as lead image)
 
 ## Key Conventions

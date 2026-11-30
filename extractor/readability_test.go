@@ -8,9 +8,12 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/mauidude/go-readability"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -374,4 +377,109 @@ func TestGetContentCustom(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, content, 6988)
 	assert.Len(t, rich, 7169)
+}
+
+// parseWithLibrary returns what the readability library alone extracts from the page, as master did
+func parseWithLibrary(t *testing.T, body string) (content, rich string) {
+	t.Helper()
+	doc, err := readability.NewDocument(body)
+	require.NoError(t, err)
+	return doc.ContentWithHTML()
+}
+
+func TestGetContentSubstackFootnotes(t *testing.T) {
+	data, err := os.ReadFile("testdata/substack-footnotes.html")
+	require.NoError(t, err)
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+
+	content, rich, err := lr.getContent(context.Background(), string(data), "https://www.tracingwoodgrains.com/p/spitting-in-the-face-of-glaude", nil)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name string
+		want string
+	}{
+		{name: "picture near the top", want: "dcbe4234-eaba-4764-bcb7-dd7a75266657_2880x2160.webp"},
+		{name: "picture inside a footnote", want: "f07be936-2f85-4836-997d-dfd60b1c44a3_1416x748.jpeg"},
+		{name: "notes heading", want: "<h2>Notes</h2>"},
+		{name: "footnote number", want: `id="footnote-1"`},
+		{name: "footnote text", want: "Propagating super intelligence to the stars"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Contains(t, rich, tt.want)
+		})
+	}
+	assert.Equal(t, 3, strings.Count(rich, `data-component-name="FootnoteToDOM"`), "every footnote once")
+
+	wantContent, wantRich := parseWithLibrary(t, string(data))
+	assert.Equal(t, wantContent, content, "text content is what the parser alone gives")
+	notes := strings.Index(rich, "<h2>Notes</h2>")
+	require.Positive(t, notes)
+	assert.Equal(t, strings.TrimSuffix(wantRich, "</div>"), rich[:notes], "the article comes first, unchanged")
+	assert.Less(t, notes, strings.Index(rich, "f07be936"), "the footnote picture is in the notes")
+}
+
+func TestGetContentSubstackLongFootnote(t *testing.T) {
+	sentence := "This sentence is part of a long footnote, and it has commas, many of them, to score well. "
+	article := strings.Repeat("The article itself says what it has to say in one paragraph of plain words here. ", 5)
+	page := `<html><head><title>Post</title></head><body><div class="navbar"><a href="/">Home</a></div>
+<article class="post"><div class="available-content"><div class="body markup"><p>` + article + `</p>
+<div class="footnote" data-component-name="FootnoteToDOM"><a id="footnote-1" href="#footnote-anchor-1" class="footnote-number">1</a>
+<div class="footnote-content">` + strings.Repeat("<p>"+strings.Repeat(sentence, 4)+"</p>", 8) + `</div></div>
+</div></div></article></body></html>`
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+
+	content, rich, err := lr.getContent(context.Background(), page, "https://example.substack.com/p/post", nil)
+	require.NoError(t, err)
+	notes := strings.Index(rich, "<h2>Notes</h2>")
+	require.Positive(t, notes)
+	assert.Contains(t, rich[:notes], "The article itself says", "the post body is the article")
+	assert.NotContains(t, rich[:notes], "part of a long footnote", "the footnote is not the article")
+	assert.Contains(t, rich[notes:], "part of a long footnote", "the footnote is in the notes")
+	assert.Contains(t, content, "The article itself says")
+	assert.NotContains(t, content, "part of a long footnote")
+}
+
+func TestGetContentWithoutSubstackFootnotes(t *testing.T) {
+	files, err := filepath.Glob("testdata/*.html")
+	require.NoError(t, err)
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	for _, f := range files {
+		if strings.HasPrefix(filepath.Base(f), "substack-") {
+			continue
+		}
+		t.Run(filepath.Base(f), func(t *testing.T) {
+			data, err := os.ReadFile(f)
+			require.NoError(t, err)
+			content, rich, err := lr.getContent(context.Background(), string(data), "http://example.com/p", nil)
+			require.NoError(t, err)
+			wantContent, wantRich := parseWithLibrary(t, string(data))
+			assert.Equal(t, wantContent, content)
+			assert.Equal(t, wantRich, rich)
+		})
+	}
+}
+
+func TestAppendSubstackFootnotes(t *testing.T) {
+	note := `<div class="footnote" data-component-name="FootnoteToDOM"><a class="footnote-number" id="footnote-1">1</a>` +
+		`<div class="footnote-content"><p>Note text.</p><script>track()</script></div></div>`
+	page := `<html><body><div class="body markup"><p>Article.</p>` + note + `</div></body></html>`
+	tests := []struct {
+		name, body, rich, want string
+	}{
+		{name: "page without footnotes", body: `<html><body><div class="footer">x</div></body></html>`,
+			rich: "<div><p>Article.</p></div>", want: "<div><p>Article.</p></div>"},
+		{name: "notes appended inside the article, without scripts", body: page, rich: "<div><p>Article.</p></div>",
+			want: `<div><p>Article.</p><h2>Notes</h2><div class="footnote" data-component-name="FootnoteToDOM">` +
+				`<a class="footnote-number" id="footnote-1">1</a><div class="footnote-content"><p>Note text.</p></div></div></div>`},
+		{name: "rich already holds the notes", body: page, rich: "<div>" + note + "</div>", want: "<div>" + note + "</div>"},
+		{name: "a lookalike class is not a footnote", body: `<html><body><div class="footnote">x</div></body></html>` +
+			`<!-- data-component-name="FootnoteToDOM" -->`, rich: "<div></div>", want: "<div></div>"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, appendSubstackFootnotes(tt.body, tt.rich))
+		})
+	}
 }
