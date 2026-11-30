@@ -472,6 +472,11 @@ func TestSubstackFootnoteAnchors(t *testing.T) {
 		assert.Equal(t, body, got)
 		assert.Empty(t, anchors)
 	})
+	t.Run("reference is cleaned of scripts", func(t *testing.T) {
+		_, anchors := hideSubstackFootnoteAnchors(`<p>a<a data-component-name="FootnoteAnchorToDOM" href="#footnote-1">` +
+			`1<script>alert(1)</script><style>p{}</style><noscript>x</noscript></a></p>`)
+		assert.Equal(t, []string{`<a data-component-name="FootnoteAnchorToDOM" href="#footnote-1">1</a>`}, anchors)
+	})
 	t.Run("hidden and restored", func(t *testing.T) {
 		ref1 := `<a class="footnote-anchor" data-component-name="FootnoteAnchorToDOM" href="#footnote-1" id="footnote-anchor-1">1</a>`
 		ref2 := `<a data-component-name="FootnoteAnchorToDOM" href="#footnote-2" id="footnote-anchor-2">2</a>`

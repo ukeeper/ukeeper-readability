@@ -34,6 +34,8 @@ func hideSubstackFootnoteAnchors(body string) (page string, anchors []string) {
 		return body, nil
 	}
 	doc.Find(substackAnchorSelector).Each(func(_ int, s *goquery.Selection) {
+		// a reference skips the parser's cleaning, so it is cleaned the way the notes are
+		s.Find("script,style,noscript").Remove()
 		h, e := goquery.OuterHtml(s)
 		if e != nil {
 			return
