@@ -138,6 +138,56 @@ func TestHTTPRetriever_TargetStatus(t *testing.T) {
 	}
 }
 
+func TestHTTPRetriever_BinaryContent(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ct := r.URL.Query().Get("ct"); ct != "" {
+			w.Header().Set("Content-Type", ct)
+		}
+		if r.URL.Path == "/moved" {
+			http.Redirect(w, r, "/doc.pdf?ct=application/pdf", http.StatusFound)
+			return
+		}
+		_, _ = w.Write([]byte("<html><body>page</body></html>"))
+	}))
+	defer ts.Close()
+
+	tests := []struct {
+		name       string
+		path       string
+		wantBinary bool
+	}{
+		{name: "png", path: "/a?ct=image/png", wantBinary: true},
+		{name: "svg", path: "/a?ct=image/svg%2Bxml", wantBinary: true},
+		{name: "pdf with parameters, mixed case", path: "/a?ct=Application/PDF%3B%20name=x.pdf", wantBinary: true},
+		{name: "octet-stream", path: "/a?ct=application/octet-stream", wantBinary: true},
+		{name: "malformed parameters", path: "/a?ct=image/jpeg%3B%3B", wantBinary: true},
+		{name: "image with trailing junk", path: "/a?ct=image/jpeg%20foo", wantBinary: true},
+		{name: "two merged pdf values", path: "/a?ct=application/pdf,%20application/pdf", wantBinary: true},
+		{name: "octet-stream with trailing junk", path: "/a?ct=application/octet-stream%20foo", wantBinary: true},
+		{name: "malformed html header", path: "/a?ct=text/html%20foo"},
+		{name: "redirect to a pdf", path: "/moved", wantBinary: true},
+		{name: "html", path: "/a?ct=text/html%3B%20charset=utf-8"},
+		{name: "plain text", path: "/a?ct=text/plain"},
+		{name: "xhtml", path: "/a?ct=application/xhtml%2Bxml"},
+		{name: "json is not refused", path: "/a?ct=application/json"},
+		{name: "sniffed type", path: "/a"},
+	}
+
+	retriever := &HTTPRetriever{Timeout: 5 * time.Second}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := retriever.Retrieve(context.Background(), ts.URL+tt.path)
+			if !tt.wantBinary {
+				require.NoError(t, err)
+				assert.Contains(t, string(result.Body), "page")
+				return
+			}
+			require.ErrorIs(t, err, ErrBinaryContent)
+			assert.Nil(t, result)
+		})
+	}
+}
+
 func TestExtractTargetStatus(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNotFound)

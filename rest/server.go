@@ -278,6 +278,8 @@ func (s *Server) contentParsedWrong(w http.ResponseWriter, r *http.Request) {
 		rest.SendErrorJSON(w, r, log.Default(), http.StatusBadRequest, nil, "OpenAI key is not set")
 	case errors.Is(err, extractor.ErrNoSelector):
 		rest.SendErrorJSON(w, r, log.Default(), http.StatusUnprocessableEntity, err, "can't find a selector for this page")
+	case errors.Is(err, extractor.ErrBinaryContent):
+		rest.SendErrorJSON(w, r, log.Default(), http.StatusBadRequest, err, "can't extract content")
 	case err != nil:
 		rest.SendErrorJSON(w, r, log.Default(), http.StatusInternalServerError, err, "can't suggest a rule")
 	default:

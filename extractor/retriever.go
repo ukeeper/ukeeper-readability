@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -53,6 +54,23 @@ func newTargetStatusError(targetURL string, code int) *TargetStatusError {
 	return &TargetStatusError{URL: targetURL, Code: code, Status: strings.TrimSpace(fmt.Sprintf("%d %s", code, http.StatusText(code)))}
 }
 
+// ErrBinaryContent is returned, wrapped, by HTTPRetriever when the target answers with an image, a PDF or
+// application/octet-stream, which have no article to extract
+var ErrBinaryContent = errors.New("binary content")
+
+// isBinaryContentType reports whether a Content-Type header names an image, a PDF or application/octet-stream.
+// other types pass, since many servers label text pages wrongly
+func isBinaryContentType(value string) bool {
+	mt, _, err := mime.ParseMediaType(value)
+	if err != nil { // the media type alone, up to junk such as a second merged value: "application/pdf, application/pdf"
+		mt = strings.ToLower(strings.TrimSpace(value))
+		if i := strings.IndexAny(mt, ";, \t"); i >= 0 {
+			mt = mt[:i]
+		}
+	}
+	return strings.HasPrefix(mt, "image/") || mt == "application/pdf" || mt == "application/octet-stream"
+}
+
 // HTTPRetriever fetches pages using a standard HTTP client
 type HTTPRetriever struct {
 	Timeout time.Duration
@@ -75,7 +93,8 @@ func (h *HTTPRetriever) httpClient() *http.Client {
 }
 
 // Retrieve fetches the URL using an HTTP GET with Safari user-agent, following redirects.
-// a 4xx or 5xx answer from the final URL is returned as *TargetStatusError without the body
+// a 4xx or 5xx answer from the final URL is returned as *TargetStatusError, and an image, PDF or
+// application/octet-stream answer as an error wrapping ErrBinaryContent, both without reading the body
 func (h *HTTPRetriever) Retrieve(ctx context.Context, reqURL string) (*RetrieveResult, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", reqURL, http.NoBody)
 	if err != nil {
@@ -97,6 +116,12 @@ func (h *HTTPRetriever) Retrieve(ctx context.Context, reqURL string) (*RetrieveR
 	if statusErr := newTargetStatusError(resp.Request.URL.String(), resp.StatusCode); statusErr != nil {
 		log.Printf("[WARN] %v", statusErr)
 		return nil, statusErr
+	}
+
+	if ct := resp.Header.Get("Content-Type"); isBinaryContentType(ct) {
+		err = fmt.Errorf("%w: %s is %s", ErrBinaryContent, resp.Request.URL.String(), ct)
+		log.Printf("[WARN] %v", err)
+		return nil, err
 	}
 
 	body, err := io.ReadAll(resp.Body)
