@@ -18,6 +18,7 @@ import (
 	"github.com/mauidude/go-readability"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/text/encoding/charmap"
 
 	"github.com/ukeeper/ukeeper-readability/datastore"
 	"github.com/ukeeper/ukeeper-readability/extractor/mocks"
@@ -35,10 +36,13 @@ func TestExtractURL(t *testing.T) {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
-			w.Header().Set("Content-Type", "text/html; charset=windows-1251") // test non-standard charset decoding
+			// test non-standard charset decoding: the header wins over the page's <meta charset=utf-8>
+			w.Header().Set("Content-Type", "text/html; charset=windows-1251")
 			testHTML, err := io.ReadAll(fh)
 			assert.NoError(t, err)
 			assert.NoError(t, fh.Close())
+			testHTML, err = charmap.Windows1251.NewEncoder().Bytes(testHTML)
+			assert.NoError(t, err)
 			_, err = w.Write(testHTML)
 			assert.NoError(t, err)
 			return
