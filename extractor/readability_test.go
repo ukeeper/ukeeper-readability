@@ -69,7 +69,7 @@ func TestExtractURL(t *testing.T) {
 			url:            ts.URL + "/2015/11/26/vsiem-mirom-dlia-obshchiei-polzy/",
 			wantURL:        ts.URL + "/2015/11/26/vsiem-mirom-dlia-obshchiei-polzy/",
 			wantTitle:      "Всем миром для общей пользы • Umputun тут был",
-			wantContentLen: 9665,
+			wantContentLen: 9698,
 			wantErr:        false,
 		},
 		{
@@ -77,7 +77,7 @@ func TestExtractURL(t *testing.T) {
 			url:            ts.URL + "/IAvTHr",
 			wantURL:        ts.URL + "/2015/11/26/vsiem-mirom-dlia-obshchiei-polzy/",
 			wantTitle:      "Всем миром для общей пользы • Umputun тут был",
-			wantContentLen: 9665,
+			wantContentLen: 9698,
 			wantErr:        false,
 		},
 		{
@@ -160,7 +160,7 @@ func TestExtractGeneral(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "UWP - Выпуск 369", a.Title)
 	assert.Equal(t, ts.URL+"/p/2015/11/22/podcast-369/", a.URL)
-	assert.Equal(t, "2015-11-22 Нагло ходил в гости. Табличка на двери сработала на 50%Никогда нас школа не хвалила. Девочка осваивает новый прибор. Мое неприятие их логики. И разошлись по будкам …Отбиваюсь от опасных ...", a.Excerpt)
+	assert.Equal(t, "2015-11-22 Нагло ходил в гости. Табличка на двери сработала на 50% Никогда нас школа не хвалила. Девочка осваивает новый прибор. Мое неприятие их логики. И разошлись по будкам … Отбиваюсь от опасных ...", a.Excerpt)
 	assert.Equal(t, "https://podcast.umputun.com/images/uwp/uwp369.jpg", a.Image)
 	assert.Equal(t, tsURL.Host, a.Domain)
 	assert.Len(t, a.AllLinks, 13)
@@ -353,7 +353,7 @@ func TestPickRetrieverNoRules(t *testing.T) {
 }
 
 func TestGetContentCustom(t *testing.T) {
-	rule := &datastore.Rule{Content: "#content p, .post-title"}
+	rule := &datastore.Rule{Content: ".content p"}
 	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
 	httpClient := &http.Client{Timeout: 30 * time.Second}
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -381,8 +381,11 @@ func TestGetContentCustom(t *testing.T) {
 
 	content, rich, err := lr.getContent(context.Background(), body, ts.URL+"/2015/09/25/poiezdka-s-apple-maps/", rule)
 	require.NoError(t, err)
-	assert.Len(t, content, 6988)
-	assert.Len(t, rich, 7169)
+	want, err := extractWithSelector(body, rule.Content)
+	require.NoError(t, err)
+	require.NotEmpty(t, want)
+	assert.Equal(t, want, content, "the rule's html, not the general parser's")
+	assert.Equal(t, want, rich)
 }
 
 // parseWithLibrary returns what the readability library alone extracts from the page, as master did
@@ -557,4 +560,60 @@ func TestAppendSubstackFootnotes(t *testing.T) {
 			assert.Equal(t, tt.want, appendSubstackFootnotes(tt.body, tt.rich))
 		})
 	}
+}
+
+func TestParseByRuleText(t *testing.T) {
+	f := &UReadability{TimeOut: time.Second, SnippetSize: 200}
+	tests := []struct {
+		name, article, selector, want string
+	}{
+		{name: "escaped markup in the article stays text", selector: "article",
+			article: "<p>Use the &lt;script&gt; tag to load code, and &lt;b&gt; for bold.</p><p>Then more words.</p>",
+			want:    "Use the <script> tag to load code, and <b> for bold. Then more words."},
+		{name: "separate matches do not run together", selector: "article p",
+			article: "<p>Part 1</p><p>results</p>", want: "Part 1 results"},
+		{name: "heading wrapped across lines still loses the title", selector: "article",
+			article: "<h1>\n\t\tPost\n\t\ttitle\n\t</h1><p>Body text here.</p>", want: "Body text here."},
+		{name: "iframe fallback markup left out", selector: "article",
+			article: `<p>Before</p><iframe src="https://x"><p>No iframes.</p></iframe><noembed><b>x</b></noembed><p>After</p>`,
+			want:    "Before After"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			page := "<html><head><title>Post title</title></head><body><nav>menu</nav><article>" + tt.article + "</article></body></html>"
+			rule := &datastore.Rule{Content: tt.selector}
+			rb, err := f.parse(context.Background(), "https://example.com/a", page, &Response{URL: "https://example.com/a"}, rule)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, rb.Content)
+		})
+	}
+}
+
+func TestParseByRuleKeepsMediaOnlyMatch(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("not really a picture"))
+	}))
+	defer ts.Close()
+	f := &UReadability{TimeOut: time.Second, SnippetSize: 200}
+	sidebar := strings.Repeat("Subscribe to our newsletter, with commas, and more words to make a long paragraph. ", 20)
+	for _, media := range []string{`<img src="` + ts.URL + `/photo.jpg">`, `<iframe src="` + ts.URL + `/embed"></iframe>`} {
+		page := "<html><head><title>Post title</title></head><body><aside><p>" + sidebar + "</p></aside>" +
+			`<div class="post">` + media + "</div></body></html>"
+		rb, err := f.parse(context.Background(), "https://example.com/a", page, &Response{URL: "https://example.com/a"},
+			&datastore.Rule{Content: ".post"})
+		require.NoError(t, err)
+		assert.NotContains(t, rb.Rich, "Subscribe", "the rule's match, not the general parser's choice")
+		assert.Contains(t, rb.Rich, ts.URL)
+	}
+}
+
+func TestParseByRuleFallsBackOnEmptyMatch(t *testing.T) {
+	f := &UReadability{TimeOut: time.Second, SnippetSize: 200}
+	paragraph := strings.Repeat("This paragraph is long enough, with commas, to be taken as the article body. ", 20)
+	page := "<html><head><title>Post title</title></head><body><div class=\"slot\">\n<!-- placeholder -->\n</div>" +
+		"<article><p>" + paragraph + "</p></article></body></html>"
+	rb, err := f.parse(context.Background(), "https://example.com/a", page, &Response{URL: "https://example.com/a"},
+		&datastore.Rule{Content: ".slot"})
+	require.NoError(t, err)
+	assert.Contains(t, rb.Content, "This paragraph is long enough")
 }

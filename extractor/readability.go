@@ -99,7 +99,9 @@ type Response struct {
 var (
 	reLinks  = regexp.MustCompile(`(href|src|action|background)="([^"]*)"`)
 	reSpaces = regexp.MustCompile(`\s+`)
-	reDot    = regexp.MustCompile(`\D(\.)\S`)
+	// a lowercase letter, a full stop and an uppercase letter: two sentences run together, unlike a
+	// domain or file name such as github.com or README.md
+	reJoinedSentence = regexp.MustCompile(`(\p{Ll})\.(\p{Lu})`)
 )
 
 const (
@@ -185,22 +187,37 @@ func (f *UReadability) parse(ctx context.Context, reqURL, body string, rb *Respo
 	return rb, nil
 }
 
-// extractWithSelector returns the inner HTML of every element matching the selector, concatenated
+// hasArticle reports whether html extracted by a rule holds something to read or look at: text, or a picture,
+// video or embed. a match that is only whitespace or comments holds neither
+func hasArticle(html string) bool {
+	if strings.TrimSpace(htmlText(html)) != "" {
+		return true
+	}
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(html))
+	if err != nil {
+		return false
+	}
+	return doc.Find("img, picture, video, audio, iframe, embed, object, svg").Length() > 0
+}
+
+// extractWithSelector returns the inner HTML of every element matching the selector, one per line, so the text
+// of one match never runs into the next
 func extractWithSelector(body, selector string) (string, error) {
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(body))
 	if err != nil {
 		return "", err
 	}
-	var res string
+	var parts []string
 	doc.Find(selector).Each(func(_ int, s *goquery.Selection) {
-		if html, err := s.Html(); err == nil {
-			res += html
+		if html, err := s.Html(); err == nil && html != "" {
+			parts = append(parts, html)
 		}
 	})
-	return res, nil
+	return strings.Join(parts, "\n"), nil
 }
 
-// getContent retrieves content from raw body string, both content (text only) and rich (with html tags).
+// getContent retrieves the article from raw body string: content is the html the caller turns into the article
+// text with getText, once; rich is the html returned in the response.
 // if rule is provided, it tries the custom rule first and falls back to the general parser on failure.
 // rule lookup for a given URL is done upstream in extractWithRules.
 func (f *UReadability) getContent(_ context.Context, body, reqURL string, rule *datastore.Rule) (content, rich string, err error) {
@@ -236,11 +253,11 @@ func (f *UReadability) getContent(_ context.Context, body, reqURL string, rule *
 		if err != nil {
 			return "", "", err
 		}
-		if res == "" {
+		if !hasArticle(res) {
 			return "", "", fmt.Errorf("nothing extracted from %s, rule=%v", reqURL, rule)
 		}
 		log.Printf("[INFO] custom rule processed for %s", reqURL)
-		return f.getText(res, ""), res, nil
+		return res, res, nil
 	}
 
 	if rule != nil {
