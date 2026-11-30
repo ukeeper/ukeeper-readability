@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,6 +28,29 @@ type RetrieveResult struct {
 	Body   []byte      // raw page content (HTML)
 	URL    string      // final URL after redirects
 	Header http.Header // response headers (for charset detection)
+}
+
+// TargetStatusError is returned by a Retriever when the target page answers with a 4xx or 5xx status,
+// so a dead or broken page is reported instead of being extracted as an article
+type TargetStatusError struct {
+	URL    string // URL that answered with the status, after redirects
+	Code   int    // HTTP status code, e.g. 404
+	Status string // status line built from the code, e.g. "404 Not Found"
+}
+
+// Error returns "<url> returned <status>"
+func (e *TargetStatusError) Error() string {
+	return fmt.Sprintf("%s returned %s", e.URL, e.Status)
+}
+
+// newTargetStatusError makes a TargetStatusError for code >= 400 and returns nil otherwise.
+// the status text comes from the code, so both retrievers produce the same message whatever
+// reason phrase the target sent
+func newTargetStatusError(targetURL string, code int) *TargetStatusError {
+	if code < http.StatusBadRequest {
+		return nil
+	}
+	return &TargetStatusError{URL: targetURL, Code: code, Status: strings.TrimSpace(fmt.Sprintf("%d %s", code, http.StatusText(code)))}
 }
 
 // HTTPRetriever fetches pages using a standard HTTP client
@@ -50,7 +74,8 @@ func (h *HTTPRetriever) httpClient() *http.Client {
 	return h.client
 }
 
-// Retrieve fetches the URL using an HTTP GET with Safari user-agent, following redirects
+// Retrieve fetches the URL using an HTTP GET with Safari user-agent, following redirects.
+// a 4xx or 5xx answer from the final URL is returned as *TargetStatusError without the body
 func (h *HTTPRetriever) Retrieve(ctx context.Context, reqURL string) (*RetrieveResult, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", reqURL, http.NoBody)
 	if err != nil {
@@ -68,6 +93,11 @@ func (h *HTTPRetriever) Retrieve(ctx context.Context, reqURL string) (*RetrieveR
 			log.Printf("[WARN] failed to close response body, error=%v", closeErr)
 		}
 	}()
+
+	if statusErr := newTargetStatusError(resp.Request.URL.String(), resp.StatusCode); statusErr != nil {
+		log.Printf("[WARN] %v", statusErr)
+		return nil, statusErr
+	}
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -136,8 +166,15 @@ type cfGotoOptions struct {
 }
 
 type cfResponse struct {
-	Success bool   `json:"success"`
-	Result  string `json:"result"`
+	Success bool    `json:"success"`
+	Result  string  `json:"result"`
+	Meta    *cfMeta `json:"meta,omitempty"`
+}
+
+// cfMeta is the optional page metadata of a /content response
+type cfMeta struct {
+	Status   float64 `json:"status"`   // HTTP status returned by the target page; a JSON number in the API schema
+	FinalURL string  `json:"finalUrl"` // URL that served the page after redirects
 }
 
 // Retrieve fetches the URL via Cloudflare Browser Rendering /content endpoint.
@@ -145,10 +182,7 @@ type cfResponse struct {
 // connection open in the meantime. aborts early if the caller's context is canceled.
 // MaxRetries: 0 means no retries. RetryDelay: 0 falls back to the package default.
 func (c *CloudflareRetriever) Retrieve(ctx context.Context, reqURL string) (*RetrieveResult, error) {
-	maxRetries := c.MaxRetries
-	if maxRetries < 0 {
-		maxRetries = 0
-	}
+	maxRetries := max(c.MaxRetries, 0)
 	baseDelay := c.RetryDelay
 	if baseDelay <= 0 {
 		baseDelay = cfDefaultRetryDelay
@@ -241,6 +275,17 @@ func (c *CloudflareRetriever) doRetrieve(ctx context.Context, reqURL string) (*R
 	// try JSON response format first: {"success": true, "result": "<html>"}
 	var cfResp cfResponse
 	if err = json.Unmarshal(body, &cfResp); err == nil {
+		if cfResp.Meta != nil {
+			targetURL := cfResp.Meta.FinalURL
+			if targetURL == "" {
+				targetURL = reqURL
+			}
+			// the target's own status, never retried: errCFRateLimited covers only Cloudflare's 429
+			if statusErr := newTargetStatusError(targetURL, int(cfResp.Meta.Status)); statusErr != nil {
+				log.Printf("[WARN] cloudflare: %v", statusErr)
+				return nil, 0, statusErr
+			}
+		}
 		switch {
 		case cfResp.Success && cfResp.Result != "":
 			body = []byte(cfResp.Result)
@@ -255,8 +300,8 @@ func (c *CloudflareRetriever) doRetrieve(ctx context.Context, reqURL string) (*R
 	header := make(http.Header)
 	header.Set("Content-Type", "text/html; charset=utf-8")
 
-	// note: URL is the original request URL, not the final URL after any JS-driven redirects,
-	// because the Cloudflare Browser Rendering /content API does not expose the final navigated URL
+	// note: URL is the original request URL, not the final URL after redirects;
+	// meta.finalUrl, when present, is used only in TargetStatusError
 	return &RetrieveResult{
 		Body:   body,
 		URL:    reqURL,

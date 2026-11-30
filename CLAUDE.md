@@ -46,7 +46,7 @@ Optional OpenAI flags, all in the `--openai.*` group: `api-key` / `OPENAI_API_KE
 
 ## Content Extraction Flow
 
-1. Fetch URL via `Retriever` interface (default: HTTP GET with 30s timeout, Safari user-agent, follows redirects; optional: Cloudflare Browser Rendering for JS-heavy sites)
+1. Fetch URL via `Retriever` interface (default: HTTP GET with 30s timeout, Safari user-agent, follows redirects; optional: Cloudflare Browser Rendering for JS-heavy sites). A 4xx/5xx from the target (HTTP status after redirects, or `meta.status` from Cloudflare) is returned as `*extractor.TargetStatusError`; API handlers answer 424 with `{"error", "target_status"}` via `sendTargetStatusError` in `rest/server.go`
 2. Detect charset from Content-Type header and `<meta>` tags, convert to UTF-8
 3. Look up custom CSS selector rule from MongoDB by domain
 4. If rule found → extract via goquery CSS selector; if fails → fall back to general parser

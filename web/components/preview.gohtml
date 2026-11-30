@@ -1,3 +1,6 @@
+{{range .Failed}}
+  <p class="preview__error">{{.}}</p>
+{{end}}
 {{if .Results}}
   <div class="preview">
       {{range $index, $result := .Results}}
