@@ -2,6 +2,7 @@ package extractor
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -411,13 +413,77 @@ func TestGetContentSubstackFootnotes(t *testing.T) {
 		})
 	}
 	assert.Equal(t, 3, strings.Count(rich, `data-component-name="FootnoteToDOM"`), "every footnote once")
+	assert.NotContains(t, rich, "ukeeper-anchor", "no placeholder id left")
 
-	wantContent, wantRich := parseWithLibrary(t, string(data))
-	assert.Equal(t, wantContent, content, "text content is what the parser alone gives")
 	notes := strings.Index(rich, "<h2>Notes</h2>")
 	require.Positive(t, notes)
-	assert.Equal(t, strings.TrimSuffix(wantRich, "</div>"), rich[:notes], "the article comes first, unchanged")
+	for i := 1; i <= 3; i++ {
+		ref := fmt.Sprintf(`<a class="footnote-anchor" data-component-name="FootnoteAnchorToDOM" href="#footnote-%d" `+
+			`id="footnote-anchor-%d" target="_self">%d</a>`, i, i, i)
+		assert.Equal(t, 1, strings.Count(rich[:notes], ref), "reference %d in the text, with its class and id", i)
+		assert.Contains(t, rich[notes:], fmt.Sprintf(`href="#footnote-anchor-%d" id="footnote-%d"`, i, i),
+			"note %d leads back to its reference", i)
+	}
+
+	// apart from the references, the article is what the parser alone gives
+	anchor := regexp.MustCompile(`<a [^>]*data-component-name="FootnoteAnchorToDOM"[^>]*>\d+</a>`)
+	wantContent, wantRich := parseWithLibrary(t, string(data))
+	assert.Equal(t, wantContent, content, "text content is what the parser alone gives")
+	assert.Equal(t, strings.TrimSuffix(wantRich, "</div>"), anchor.ReplaceAllString(rich[:notes], ""),
+		"the article comes first, unchanged")
 	assert.Less(t, notes, strings.Index(rich, "f07be936"), "the footnote picture is in the notes")
+}
+
+func TestGetContentSubstackReferenceInShortParagraph(t *testing.T) {
+	// a short paragraph with a reference before a list that outscores the post body: the paragraph is kept only
+	// while the reference adds no link to it
+	item := "<li><p>" + strings.Repeat("A long list item that says a lot, with commas, many of them, here. ", 6) + "</p></li>"
+	page := `<html><head><title>Post</title></head><body><article class="post"><div class="body markup">` +
+		`<p>Here is my short intro.<a class="footnote-anchor" data-component-name="FootnoteAnchorToDOM" ` +
+		`href="#footnote-1" id="footnote-anchor-1">1</a> Read on.</p><ul>` + strings.Repeat(item, 10) + `</ul>` +
+		`<div class="footnote" data-component-name="FootnoteToDOM"><a class="footnote-number" href="#footnote-anchor-1" ` +
+		`id="footnote-1">1</a><div class="footnote-content"><p>The note.</p></div></div></div></article></body></html>`
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	_, rich, err := lr.getContent(context.Background(), page, "https://example.substack.com/p/post", nil)
+	require.NoError(t, err)
+	assert.Contains(t, rich, "Here is my short intro.", "the intro stays in the article")
+	assert.Contains(t, rich, `id="footnote-anchor-1">1</a> Read on.`, "with its reference")
+}
+
+func TestGetContentSubstackShortPost(t *testing.T) {
+	// a post too short for the parser's first pass is parsed as on master, whose retries keep the references
+	page := `<html><head><title>Post</title></head><body><div class="newsletter"><p>Subscribe, now.</p></div>` +
+		`<article class="post"><div class="body markup"><p>Red, tan, blue, gold, X.<a class="footnote-anchor" ` +
+		`data-component-name="FootnoteAnchorToDOM" href="#footnote-1" id="footnote-anchor-1">1</a> End.</p>` +
+		`<div class="footnote" data-component-name="FootnoteToDOM"><a class="footnote-number" href="#footnote-anchor-1" ` +
+		`id="footnote-1">1</a><div class="footnote-content"><p>The note.</p></div></div></div></article></body></html>`
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	content, rich, err := lr.getContent(context.Background(), page, "https://example.substack.com/p/post", nil)
+	require.NoError(t, err)
+	wantContent, wantRich := parseWithLibrary(t, page)
+	assert.Equal(t, wantContent, content, "text content is what the parser alone gives")
+	assert.Equal(t, appendSubstackFootnotes(page, wantRich), rich, "rich is the parser's own with the notes appended")
+}
+
+func TestSubstackFootnoteAnchors(t *testing.T) {
+	t.Run("page without references is not touched", func(t *testing.T) {
+		body := `<html><body><a class="footnote-anchor" id="footnote-anchor-1">1</a></body></html>`
+		got, anchors := hideSubstackFootnoteAnchors(body)
+		assert.Equal(t, body, got)
+		assert.Empty(t, anchors)
+	})
+	t.Run("hidden and restored", func(t *testing.T) {
+		ref1 := `<a class="footnote-anchor" data-component-name="FootnoteAnchorToDOM" href="#footnote-1" id="footnote-anchor-1">1</a>`
+		ref2 := `<a data-component-name="FootnoteAnchorToDOM" href="#footnote-2" id="footnote-anchor-2">2</a>`
+		got, anchors := hideSubstackFootnoteAnchors(`<p>a` + ref1 + `b` + ref2 + `</p>`)
+		assert.Equal(t, []string{ref1, ref2}, anchors)
+		assert.Contains(t, got, `<p>a<span id="ukeeper-anchor-0"></span>b<span id="ukeeper-anchor-1"></span></p>`)
+		assert.NotContains(t, got, "<a", "no link left for the parser to score")
+		rich := `<div><span data-x="1" id="ukeeper-anchor-1"></span><p>x<span id="ukeeper-anchor-0"></span>` +
+			`<span id="ukeeper-anchor-1"></span></p></div>`
+		assert.Equal(t, `<div><span data-x="1" id="ukeeper-anchor-1"></span><p>x`+ref1+ref2+`</p></div>`,
+			restoreSubstackFootnoteAnchors(rich, anchors), "only the placeholders themselves are replaced")
+	})
 }
 
 func TestGetContentSubstackLongFootnote(t *testing.T) {
