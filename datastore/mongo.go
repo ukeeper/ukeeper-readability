@@ -4,6 +4,7 @@ package datastore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	log "github.com/go-pkgz/lgr"
@@ -18,7 +19,10 @@ type MongoServer struct {
 	dbName string
 }
 
-// New MongoServer
+// pingTimeout limits the server check in New; a var so tests can shorten it
+var pingTimeout = 5 * time.Second
+
+// New connects to the mongo server and checks that it answers
 func New(connectionURI, dbName string, delay time.Duration) (*MongoServer, error) {
 	log.Printf("[INFO] connect to mongo server with db=%s, delay=%s", dbName, delay)
 	if delay > 0 {
@@ -32,6 +36,16 @@ func New(connectionURI, dbName string, delay time.Duration) (*MongoServer, error
 	client, err := mongo.Connect(options.Client().ApplyURI(connectionURI))
 	if err != nil {
 		return nil, err
+	}
+
+	// Connect doesn't reach the server, so a wrong host or password would surface only as missing rules later
+	ctx, cancel := context.WithTimeout(context.Background(), pingTimeout)
+	defer cancel()
+	if err = client.Ping(ctx, nil); err != nil {
+		if dErr := client.Disconnect(context.Background()); dErr != nil {
+			log.Printf("[WARN] can't disconnect from mongo, %v", dErr)
+		}
+		return nil, fmt.Errorf("ping mongo: %w", err)
 	}
 
 	return &MongoServer{client: client, dbName: dbName}, nil

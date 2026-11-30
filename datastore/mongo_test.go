@@ -3,6 +3,7 @@ package datastore
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"sync/atomic"
 	"testing"
@@ -58,6 +59,40 @@ func TestNew(t *testing.T) {
 	t.Run("wrong connection string", func(t *testing.T) {
 		server, err := New("wrong", "test_ureadability", 0)
 		require.Error(t, err)
+		assert.Nil(t, server)
+	})
+
+	t.Run("unreachable server", func(t *testing.T) {
+		st := time.Now()
+		server, err := New("mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=200", "test_ureadability", 0)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "ping mongo")
+		assert.Nil(t, server)
+		assert.Less(t, time.Since(st), pingTimeout, "fails on the server selection timeout")
+	})
+
+	t.Run("ping deadline", func(t *testing.T) {
+		orig := pingTimeout
+		pingTimeout = 300 * time.Millisecond
+		defer func() { pingTimeout = orig }()
+		st := time.Now()
+		server, err := New("mongodb://127.0.0.1:1/", "test_ureadability", 0) // driver default: 30s server selection
+		require.Error(t, err)
+		assert.Nil(t, server)
+		assert.Less(t, time.Since(st), 5*time.Second, "New gives up at pingTimeout")
+	})
+
+	t.Run("wrong password", func(t *testing.T) {
+		u, err := url.Parse(mongoURI)
+		require.NoError(t, err)
+		u.User = url.UserPassword("nobody", "wrong")
+		u.Path = "/" // the driver wants a slash before the options
+		q := u.Query()
+		q.Set("serverSelectionTimeoutMS", "2000")
+		u.RawQuery = q.Encode()
+		server, err := New(u.String(), "test_ureadability", 0)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "ping mongo")
 		assert.Nil(t, server)
 	})
 
