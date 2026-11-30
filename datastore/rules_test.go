@@ -149,6 +149,29 @@ func TestRulesGet(t *testing.T) {
 		assert.Equal(t, "article", found.Content)
 	})
 
+	t.Run("match urls limit the rule to matching urls", func(t *testing.T) {
+		domain := randDomain()
+		_, err := rules.Save(context.Background(), Rule{Domain: domain, Content: "article", Enabled: true,
+			MatchURLs: []string{"/blog/", " /notes/\r"}})
+		require.NoError(t, err)
+
+		_, ok := rules.Get(context.Background(), "https://"+domain+"/blog/post")
+		assert.True(t, ok, "first entry")
+		_, ok = rules.Get(context.Background(), "https://"+domain+"/notes/1")
+		assert.True(t, ok, "entry with surrounding whitespace")
+		_, ok = rules.Get(context.Background(), "https://"+domain+"/news/item")
+		assert.False(t, ok, "url matching no entry")
+	})
+
+	t.Run("blank match urls match every url", func(t *testing.T) {
+		domain := randDomain()
+		_, err := rules.Save(context.Background(), Rule{Domain: domain, Content: "article", Enabled: true, MatchURLs: []string{""}})
+		require.NoError(t, err)
+
+		_, ok := rules.Get(context.Background(), "https://"+domain+"/any/path")
+		assert.True(t, ok)
+	})
+
 	t.Run("disabled rule not found", func(t *testing.T) {
 		domain := randDomain()
 		rule := Rule{Domain: domain, Content: "article", Enabled: true}
@@ -179,6 +202,29 @@ func TestRulesGet(t *testing.T) {
 		_, ok := rules.Get(ctx, "https://example.com")
 		assert.False(t, ok)
 	})
+}
+
+func TestRuleMatchesURL(t *testing.T) {
+	tests := []struct {
+		name      string
+		matchURLs []string
+		url       string
+		want      bool
+	}{
+		{name: "no match urls", url: "https://example.com/a", want: true},
+		{name: "empty list", matchURLs: []string{}, url: "https://example.com/a", want: true},
+		{name: "blank entries only", matchURLs: []string{"", " ", "\r"}, url: "https://example.com/a", want: true},
+		{name: "substring match", matchURLs: []string{"/blog/"}, url: "https://example.com/blog/a", want: true},
+		{name: "no match", matchURLs: []string{"/blog/"}, url: "https://example.com/news/a", want: false},
+		{name: "blank entry beside a real one doesn't widen it", matchURLs: []string{"", "/blog/"}, url: "https://example.com/news/a", want: false},
+		{name: "second entry matches", matchURLs: []string{"/blog/", "?id="}, url: "https://example.com/page?id=7", want: true},
+		{name: "entry trimmed", matchURLs: []string{" /blog/\r"}, url: "https://example.com/blog/a", want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, Rule{MatchURLs: tt.matchURLs}.MatchesURL(tt.url))
+		})
+	}
 }
 
 func TestRulesGetByID(t *testing.T) {

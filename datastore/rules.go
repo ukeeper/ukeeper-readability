@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"strings"
 
 	log "github.com/go-pkgz/lgr"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -64,9 +65,30 @@ func (r RulesDAO) Get(ctx context.Context, rURL string) (Rule, bool) {
 		log.Printf("[DEBUG] no custom rule for %s", rURL)
 		return Rule{}, false
 	}
-	result := rules[0]
-	log.Printf("[INFO] found rule for %s = [%v]", rURL, result)
-	return result, true
+	for i := range rules {
+		if rules[i].MatchesURL(rURL) {
+			log.Printf("[INFO] found rule for %s = [%v]", rURL, rules[i])
+			return rules[i], true
+		}
+	}
+	log.Printf("[DEBUG] rule for %s doesn't match %s, match_url=%q", u.Host, rURL, rules[0].MatchURLs)
+	return Rule{}, false
+}
+
+// MatchesURL reports whether the rule applies to rURL. A rule without match URLs applies to every URL of its
+// domain; otherwise rURL has to contain one of them. Blank entries are ignored, so a stored [""] matches everything.
+func (s Rule) MatchesURL(rURL string) bool {
+	restricted := false
+	for _, m := range s.MatchURLs {
+		if m = strings.TrimSpace(m); m == "" {
+			continue
+		}
+		restricted = true
+		if strings.Contains(rURL, m) {
+			return true
+		}
+	}
+	return !restricted
 }
 
 // GetByID returns record by id
