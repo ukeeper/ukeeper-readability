@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PuerkitoBio/goquery"
 	"github.com/mauidude/go-readability"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -603,6 +604,45 @@ func TestParseByRuleText(t *testing.T) {
 	}
 }
 
+func TestMetaImage(t *testing.T) {
+	base, err := url.Parse("https://example.com/blog/post")
+	require.NoError(t, err)
+	tests := []struct {
+		name string
+		head string
+		want string
+	}{
+		{name: "og:image", head: `<meta property="og:image" content="https://cdn.example.com/a.png">`,
+			want: "https://cdn.example.com/a.png"},
+		{name: "relative og:image resolved against the page", head: `<meta property="og:image" content="/img/a.png">`,
+			want: "https://example.com/img/a.png"},
+		{name: "content before property", head: `<meta content="https://cdn.example.com/b.png" property="og:image">`,
+			want: "https://cdn.example.com/b.png"},
+		{name: "og:image wins over twitter:image",
+			head: `<meta name="twitter:image" content="https://x.example.com/t.png"><meta property="og:image" content="https://x.example.com/o.png">`,
+			want: "https://x.example.com/o.png"},
+		{name: "og:image declared with name", head: `<meta name="og:image" content="https://x.example.com/n.png">`,
+			want: "https://x.example.com/n.png"},
+		{name: "twitter:image when og:image is missing", head: `<meta name="twitter:image" content="https://x.example.com/t.png">`,
+			want: "https://x.example.com/t.png"},
+		{name: "link image_src", head: `<link rel="image_src" href="pic.jpg">`, want: "https://example.com/blog/pic.jpg"},
+		{name: "image_src among other rel values", head: `<link rel="apple-touch-icon image_src" href="/pic.jpg">`,
+			want: "https://example.com/pic.jpg"},
+		{name: "empty and non-http values skipped",
+			head: `<meta property="og:image" content=" "><meta property="og:image" content="data:image/png;base64,AAAA">` +
+				`<meta name="twitter:image" content="https://x.example.com/t.png">`,
+			want: "https://x.example.com/t.png"},
+		{name: "nothing declared", head: `<meta name="description" content="x">`, want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			doc, err := goquery.NewDocumentFromReader(strings.NewReader("<html><head>" + tt.head + "</head><body></body></html>"))
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, metaImage(doc, base))
+		})
+	}
+}
+
 func TestParseByRuleKeepsMediaOnlyMatch(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("not really a picture"))
@@ -630,4 +670,44 @@ func TestParseByRuleFallsBackOnEmptyMatch(t *testing.T) {
 		&datastore.Rule{Content: ".slot"})
 	require.NoError(t, err)
 	assert.Contains(t, rb.Content, "This paragraph is long enough")
+}
+
+func TestParseLeadImage(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("not really a png"))
+	}))
+	defer ts.Close()
+
+	paragraph := strings.Repeat("This paragraph is long enough, with commas, to be taken as the article body. ", 20)
+	page := func(bodyImg string) string {
+		return `<html><head><title>Post</title><meta property="og:image" content="/og.png"></head><body>` +
+			`<div class="nav">menu</div><article><p>` + paragraph + `</p>` + bodyImg + `<p>` + paragraph + `</p></article></body></html>`
+	}
+	f := &UReadability{TimeOut: time.Second, SnippetSize: 200}
+
+	t.Run("og:image when the article has no picture", func(t *testing.T) {
+		rb, err := f.parse(context.Background(), ts.URL+"/post", page(""), &Response{URL: ts.URL + "/post"}, nil)
+		require.NoError(t, err)
+		assert.Equal(t, ts.URL+"/og.png", rb.Image)
+		assert.Empty(t, rb.AllImages)
+	})
+	t.Run("relative og:image resolved against the final URL after a redirect", func(t *testing.T) {
+		rb, err := f.parse(context.Background(), ts.URL+"/short", strings.Replace(page(""), `content="/og.png"`, `content="og.png"`, 1),
+			&Response{URL: ts.URL + "/blog/post"}, nil)
+		require.NoError(t, err)
+		assert.Equal(t, ts.URL+"/blog/og.png", rb.Image)
+	})
+	t.Run("data: placeholder in the article does not hide og:image", func(t *testing.T) {
+		rb, err := f.parse(context.Background(), ts.URL+"/post",
+			page(`<img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">`),
+			&Response{URL: ts.URL + "/post"}, nil)
+		require.NoError(t, err)
+		assert.Equal(t, ts.URL+"/og.png", rb.Image)
+		assert.Empty(t, rb.AllImages)
+	})
+	t.Run("picture in the article wins over og:image", func(t *testing.T) {
+		rb, err := f.parse(context.Background(), ts.URL+"/post", page(`<img src="`+ts.URL+`/body.png">`), &Response{URL: ts.URL + "/post"}, nil)
+		require.NoError(t, err)
+		assert.Equal(t, ts.URL+"/body.png", rb.Image)
+	})
 }
