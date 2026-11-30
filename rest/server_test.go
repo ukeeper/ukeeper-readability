@@ -455,6 +455,40 @@ func TestServer_TargetStatus(t *testing.T) {
 	})
 }
 
+func TestServer_BinaryContent(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/pdf")
+		_, _ = w.Write([]byte("%PDF-1.7 <html><head><title>Not an article</title></head></html>"))
+	}))
+	defer target.Close()
+
+	ts, srv := startupT(t)
+	defer ts.Close()
+
+	body, code := get(t, ts.URL+"/api/content/v1/parser?url="+url.QueryEscape(target.URL+"/doc.pdf"))
+	assert.Equal(t, http.StatusBadRequest, code, body)
+	assert.JSONEq(t, `{"error": "can't extract content"}`, body)
+
+	resp, err := post(t, ts.URL+"/api/extract", fmt.Sprintf(`{"url": %q}`, target.URL+"/doc.pdf"))
+	require.NoError(t, err)
+	b, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode, string(b))
+	assert.JSONEq(t, `{"error": "can't extract content"}`, string(b))
+
+	client := &mocks.OpenAIClientMock{CreateChatCompletionFunc: summaryAnswer(`{"selector": "h1"}`)}
+	srv.Readability.OpenAI = client
+	resp, err = post(t, ts.URL+"/api/content-parsed-wrong?url="+url.QueryEscape(target.URL+"/doc.pdf"), "")
+	require.NoError(t, err)
+	b, err = io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode, string(b))
+	assert.JSONEq(t, `{"error": "can't extract content"}`, string(b))
+	assert.Empty(t, client.CreateChatCompletionCalls())
+}
+
 func TestServer_RuleHappyFlow(t *testing.T) {
 	ts, _ := startupT(t)
 	defer ts.Close()
