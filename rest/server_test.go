@@ -1,6 +1,7 @@
 package rest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-pkgz/lgr"
 	"github.com/go-pkgz/rest"
 	"github.com/sashabaranov/go-openai"
 	"github.com/stretchr/testify/assert"
@@ -243,6 +245,137 @@ func TestServer_LegacyExtract(t *testing.T) {
 		fmt.Sprintf(`?url=%s/2015/11/26/vsiem-mirom-dlia-obshchiei-polzy/&token=secret`, tss.URL))
 	assert.Equal(t, http.StatusOK, code)
 	assert.NotEmpty(t, b)
+}
+
+func TestServer_TargetStatus(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok":
+			_, _ = w.Write([]byte("<html><head><title>Fine</title></head><body><p>This is a test article.</p></body></html>"))
+		case "/moved":
+			http.Redirect(w, r, "/gone", http.StatusFound)
+		case "/gone":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("<html><head><title>404 Not Found</title></head><body><h1>404 Not Found</h1></body></html>"))
+		case "/removed":
+			w.WriteHeader(http.StatusGone)
+			_, _ = w.Write([]byte("<html><head><title>410 Gone</title></head><body>gone</body></html>"))
+		case "/broken":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("<html><head><title>Error</title></head><body>error</body></html>"))
+		}
+	}))
+	defer target.Close()
+
+	tests := []struct {
+		name     string
+		path     string
+		wantJSON string // expected 424 body, empty for a page that is extracted
+	}{
+		{name: "200 is extracted", path: "/ok"},
+		{name: "404", path: "/gone", wantJSON: `{"error": "%s/gone returned 404 Not Found", "target_status": 404}`},
+		{name: "410", path: "/removed", wantJSON: `{"error": "%s/removed returned 410 Gone", "target_status": 410}`},
+		{name: "500", path: "/broken", wantJSON: `{"error": "%s/broken returned 500 Internal Server Error", "target_status": 500}`},
+		{name: "redirect to 404", path: "/moved", wantJSON: `{"error": "%s/gone returned 404 Not Found", "target_status": 404}`},
+	}
+
+	ts, _ := startupT(t)
+	defer ts.Close()
+
+	check := func(t *testing.T, status int, header http.Header, body, wantJSON string) {
+		t.Helper()
+		if wantJSON == "" {
+			require.Equal(t, http.StatusOK, status, body)
+			var res extractor.Response
+			require.NoError(t, json.Unmarshal([]byte(body), &res))
+			assert.Equal(t, "Fine", res.Title)
+			return
+		}
+		require.Equal(t, http.StatusFailedDependency, status, body)
+		assert.Equal(t, "application/json; charset=utf-8", header.Get("Content-Type"))
+		assert.JSONEq(t, fmt.Sprintf(wantJSON, target.URL), body)
+	}
+
+	for _, tt := range tests {
+		t.Run("parser "+tt.name, func(t *testing.T) {
+			resp, err := http.Get(ts.URL + "/api/content/v1/parser?url=" + url.QueryEscape(target.URL+tt.path))
+			require.NoError(t, err)
+			b, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			check(t, resp.StatusCode, resp.Header, string(b), tt.wantJSON)
+		})
+		t.Run("extract "+tt.name, func(t *testing.T) {
+			resp, err := post(t, ts.URL+"/api/extract", fmt.Sprintf(`{"url": %q}`, target.URL+tt.path))
+			require.NoError(t, err)
+			b, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			check(t, resp.StatusCode, resp.Header, string(b), tt.wantJSON)
+		})
+	}
+
+	t.Run("parser with summary does not summarise or cache a dead page", func(t *testing.T) {
+		client := &mocks.OpenAIClientMock{CreateChatCompletionFunc: summaryAnswer("summary of a 404 page")}
+		summaries := &mocks.SummariesMock{
+			GetFunc:  func(context.Context, string) (datastore.Summary, bool) { return datastore.Summary{}, false },
+			SaveFunc: func(context.Context, datastore.Summary) error { return nil },
+		}
+		srv := Server{Token: "secret", Readability: extractor.UReadability{TimeOut: 5 * time.Second, SnippetSize: 300,
+			OpenAI: client, Summaries: summaries}}
+		rr := httptest.NewRecorder()
+		srv.extractArticleEmulateReadability(rr, httptest.NewRequest("GET",
+			"/api/content/v1/parser?token=secret&summary=true&url="+url.QueryEscape(target.URL+"/gone"), http.NoBody))
+		check(t, rr.Code, rr.Header(), rr.Body.String(), `{"error": "%s/gone returned 404 Not Found", "target_status": 404}`)
+		assert.Empty(t, client.CreateChatCompletionCalls())
+		assert.Empty(t, summaries.GetCalls())
+		assert.Empty(t, summaries.SaveCalls())
+	})
+
+	t.Run("token is not logged", func(t *testing.T) {
+		var buf safeBuffer
+		lgr.Setup(lgr.Out(&buf), lgr.Err(&buf), lgr.Debug)
+		defer lgr.Setup()
+		srv := Server{Token: "secret-token-value", Readability: extractor.UReadability{TimeOut: 5 * time.Second, SnippetSize: 300}}
+		rr := httptest.NewRecorder()
+		srv.extractArticleEmulateReadability(rr, httptest.NewRequest("GET",
+			"/api/content/v1/parser?token=secret-token-value&url="+url.QueryEscape(target.URL+"/gone"), http.NoBody))
+		require.Equal(t, http.StatusFailedDependency, rr.Code, rr.Body.String())
+		assert.Contains(t, buf.String(), "/gone returned 404 Not Found", "the retriever logs the dead target")
+		assert.NotContains(t, buf.String(), "secret-token-value")
+	})
+
+	t.Run("content-parsed-wrong does not ask for or store a rule", func(t *testing.T) {
+		ts, srv := startupT(t)
+		defer ts.Close()
+		client := &mocks.OpenAIClientMock{CreateChatCompletionFunc: summaryAnswer(`{"selector": "h1"}`)}
+		srv.Readability.OpenAI = client
+		resp, err := post(t, ts.URL+"/api/content-parsed-wrong?url="+url.QueryEscape(target.URL+"/gone"), "")
+		require.NoError(t, err)
+		b, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		check(t, resp.StatusCode, resp.Header, string(b), `{"error": "%s/gone returned 404 Not Found", "target_status": 404}`)
+		assert.Empty(t, client.CreateChatCompletionCalls())
+		rules, ok := srv.Readability.Rules.(*mocks.RulesMock)
+		require.True(t, ok)
+		assert.Empty(t, rules.SaveIfAbsentCalls())
+	})
+
+	t.Run("preview shows the submitted failed urls and keeps the others", func(t *testing.T) {
+		resp, err := postFormUrlencoded(t, ts.URL+"/api/preview",
+			"content=&test_urls="+url.QueryEscape(target.URL+"/gone\n"+target.URL+"/moved\n"+target.URL+"/ok"))
+		require.NoError(t, err)
+		b, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, http.StatusOK, resp.StatusCode, string(b))
+		assert.Contains(t, string(b), `<p class="preview__error">`+target.URL+"/gone: returned 404 Not Found</p>")
+		assert.Contains(t, string(b), `<p class="preview__error">`+target.URL+"/moved: returned 404 Not Found</p>",
+			"a redirected test url is shown as submitted")
+		assert.Contains(t, string(b), "<summary>Fine</summary>")
+		assert.NotContains(t, string(b), "<summary>404 Not Found</summary>")
+	})
 }
 
 func TestServer_RuleHappyFlow(t *testing.T) {
@@ -935,6 +1068,24 @@ func postFormUrlencoded(t *testing.T, url, body string) (*http.Response, error) 
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.SetBasicAuth("admin", "password")
 	return client.Do(req)
+}
+
+// safeBuffer is a bytes.Buffer safe for the concurrent writes of a logger
+type safeBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *safeBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *safeBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 // startupT runs fully configured testing server with in-memory rules store

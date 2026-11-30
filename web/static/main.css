@@ -290,6 +290,10 @@
   border-radius: 3px;
   font-size: 16px;
 }
+.preview__error {
+  color: #e05020;
+  font-size: 16px;
+}
 .preview__summary {
   white-space: pre-line;
 }

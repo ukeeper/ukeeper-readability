@@ -180,6 +180,9 @@ func (s *Server) extractArticle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res, err := s.Readability.Extract(r.Context(), artRequest.URL)
+	if sendTargetStatusError(w, err) {
+		return
+	}
 	if err != nil {
 		rest.SendErrorJSON(w, r, log.Default(), http.StatusBadRequest, err, "can't extract content")
 		return
@@ -217,6 +220,9 @@ func (s *Server) extractArticleEmulateReadability(w http.ResponseWriter, r *http
 	}
 
 	res, err := s.Readability.Extract(r.Context(), extractURL)
+	if sendTargetStatusError(w, err) {
+		return
+	}
 	if err != nil {
 		rest.SendErrorJSON(w, r, log.Default(), http.StatusBadRequest, err, "can't extract content")
 		return
@@ -248,6 +254,9 @@ func (s *Server) contentParsedWrong(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithDeadline(r.Context(), start.Add(openAIBudget))
 	defer cancel()
 	res, err := s.Readability.SuggestRule(ctx, extractURL)
+	if sendTargetStatusError(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, extractor.ErrOpenAIDisabled):
 		rest.SendErrorJSON(w, r, log.Default(), http.StatusBadRequest, nil, "OpenAI key is not set")
@@ -284,9 +293,16 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	responses := make([]extractor.Response, 0, len(testURLs))
+	var failed []string // messages for test URLs whose page answered 4xx or 5xx
 	for _, url := range testURLs {
 		log.Printf("[DEBUG] custom rule provided for %s: %v", url, tempRule)
 		result, e := s.Readability.ExtractByRule(r.Context(), url, tempRule)
+		if statusErr, ok := errors.AsType[*extractor.TargetStatusError](e); ok {
+			// shown in the preview, so a dead test URL is visible instead of silently missing
+			log.Printf("[WARN] failed to extract content for %s: %v", url, e)
+			failed = append(failed, fmt.Sprintf("%s: returned %s", url, statusErr.Status)) // submitted url, not the redirect target
+			continue
+		}
 		if e != nil {
 			log.Printf("[WARN] failed to extract content for %s: %v", url, e)
 			continue
@@ -333,8 +349,10 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 
 	data := struct {
 		Results []result
+		Failed  []string
 	}{
 		Results: results,
+		Failed:  failed,
 	}
 
 	err = s.rulePage.ExecuteTemplate(w, "preview.gohtml", data)
@@ -407,6 +425,21 @@ func (s *Server) toggleRule(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+}
+
+// sendTargetStatusError answers 424 Failed Dependency with {"error": "<url> returned 404 Not Found", "target_status": 404}
+// when err is a *extractor.TargetStatusError, and returns false without writing anything otherwise.
+// it does not log: the retriever already logs the target URL and status, and the request URL can hold the token
+func sendTargetStatusError(w http.ResponseWriter, err error) bool {
+	statusErr, ok := errors.AsType[*extractor.TargetStatusError](err)
+	if !ok {
+		return false
+	}
+	// rest.RenderJSON sets the content type only after the status is written, so set it first
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusFailedDependency)
+	rest.RenderJSON(w, JSON{"error": statusErr.Error(), "target_status": statusErr.Code})
+	return true
 }
 
 // authFake just a dummy post request used for external check for protected resource

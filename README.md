@@ -48,6 +48,14 @@ When Cloudflare credentials are not set, the service uses a standard HTTP client
     POST /api/extract {url: http://aa.com/blah}  - extract content
     POST /api/content-parsed-wrong?url=http://aa.com/blah - ask OpenAI for a rule for a page that is parsed wrong (credentials required)
 
+When the target page answers with a 4xx or 5xx status (after redirects), nothing is extracted, summarised or stored, and the extraction endpoints answer `424 Failed Dependency` with the status of the page:
+
+```json
+{"error": "https://example.com/gone returned 404 Not Found", "target_status": 404}
+```
+
+The URL in `error` is the final URL after redirects when it is known, otherwise the requested one (Cloudflare does not always report the final URL). `GET /api/content/v1/parser`, `POST /api/extract` and `POST /api/content-parsed-wrong` use this response; the rule preview in the web UI lists each such test URL as submitted, with the status, instead of its page. Other failures keep their current status codes. With Cloudflare Browser Rendering the status comes from `meta.status` of the Cloudflare response; when Cloudflare does not report it, the page is extracted as before.
+
 Summary generation requires the server token to be set and an OpenAI API key. Summaries are cached in MongoDB for 30 days, keyed by model, prompt and article text; a TTL index removes expired ones. When the key is set, rule previews in the web UI also show a summary.
 
 `POST /api/content-parsed-wrong` uses the same credentials as the rule management routes and calls OpenAI only when it is requested, never during normal extraction. The model gets an outline of the page body and suggests a CSS selector for the article. The selector is applied to the page and accepted only when it matches a plausible amount of text, not nearly the whole page and not what is extracted now; up to three suggestions are tried. The response holds the selector, the page extracted with it and `saved`. When the domain has no rule yet, the selector is stored as a **disabled** rule, so nothing changes for readers until it is reviewed and enabled in the web UI. When the domain already has a rule, enabled or not, that rule is left as it is and only the suggestion is returned.

@@ -3,6 +3,8 @@ package extractor
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -79,6 +81,76 @@ func TestHTTPRetriever_Retrieve(t *testing.T) {
 			assert.NotNil(t, result.Header)
 		})
 	}
+}
+
+func TestHTTPRetriever_TargetStatus(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok":
+			_, _ = w.Write([]byte("<html><body>fine</body></html>"))
+		case "/moved":
+			http.Redirect(w, r, "/gone", http.StatusMovedPermanently)
+		case "/gone":
+			http.NotFound(w, r)
+		case "/removed":
+			w.WriteHeader(http.StatusGone)
+			_, _ = w.Write([]byte("<html><head><title>410 Gone</title></head></html>"))
+		case "/broken":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("<html><head><title>oops</title></head></html>"))
+		case "/origin-error":
+			w.WriteHeader(520) // no standard status text
+		}
+	}))
+	defer ts.Close()
+
+	tests := []struct {
+		name       string
+		path       string
+		wantURL    string // URL in the error, empty when no error is expected
+		wantCode   int
+		wantStatus string
+	}{
+		{name: "200 is extracted", path: "/ok"},
+		{name: "404", path: "/gone", wantURL: "/gone", wantCode: 404, wantStatus: "404 Not Found"},
+		{name: "410", path: "/removed", wantURL: "/removed", wantCode: 410, wantStatus: "410 Gone"},
+		{name: "500", path: "/broken", wantURL: "/broken", wantCode: 500, wantStatus: "500 Internal Server Error"},
+		{name: "redirect to 404 reports the final url", path: "/moved", wantURL: "/gone", wantCode: 404, wantStatus: "404 Not Found"},
+		{name: "unknown code", path: "/origin-error", wantURL: "/origin-error", wantCode: 520, wantStatus: "520"},
+	}
+
+	retriever := &HTTPRetriever{Timeout: 5 * time.Second}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := retriever.Retrieve(context.Background(), ts.URL+tt.path)
+			if tt.wantCode == 0 {
+				require.NoError(t, err)
+				assert.Equal(t, "<html><body>fine</body></html>", string(result.Body))
+				return
+			}
+			require.Error(t, err)
+			assert.Nil(t, result)
+			statusErr, ok := errors.AsType[*TargetStatusError](err)
+			require.True(t, ok, "want *TargetStatusError, got %T: %v", err, err)
+			assert.Equal(t, TargetStatusError{URL: ts.URL + tt.wantURL, Code: tt.wantCode, Status: tt.wantStatus}, *statusErr)
+			assert.Equal(t, ts.URL+tt.wantURL+" returned "+tt.wantStatus, err.Error())
+		})
+	}
+}
+
+func TestExtractTargetStatus(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("<html><head><title>404 Not Found</title></head><body><h1>404 Not Found</h1></body></html>"))
+	}))
+	defer ts.Close()
+
+	lr := UReadability{TimeOut: 5 * time.Second, SnippetSize: 200}
+	res, err := lr.Extract(context.Background(), ts.URL+"/dead")
+	assert.Nil(t, res, "a dead page must not be extracted as an article")
+	statusErr, ok := errors.AsType[*TargetStatusError](err)
+	require.True(t, ok, "want *TargetStatusError, got %T: %v", err, err)
+	assert.Equal(t, http.StatusNotFound, statusErr.Code)
 }
 
 func TestHTTPRetriever_UserAgent(t *testing.T) {
@@ -190,6 +262,71 @@ func TestCloudflareRetriever_Retrieve(t *testing.T) {
 			assert.Equal(t, tt.wantBody, string(result.Body))
 			assert.Equal(t, tt.wantURL, result.URL)
 			assert.Equal(t, "text/html; charset=utf-8", result.Header.Get("Content-Type"))
+		})
+	}
+}
+
+func TestCloudflareRetriever_TargetStatus(t *testing.T) {
+	const testHTML = "<html><body>rendered content</body></html>"
+	var calls atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var req cfRequest
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		w.Header().Set("Content-Type", "application/json")
+		switch req.URL {
+		case "https://example.com/ok":
+			_, _ = fmt.Fprintf(w, `{"success":true,"result":%q,"meta":{"status":200,"finalUrl":"https://example.com/ok"}}`, testHTML)
+		case "https://example.com/no-meta":
+			_, _ = fmt.Fprintf(w, `{"success":true,"result":%q}`, testHTML)
+		case "https://example.com/moved":
+			_, _ = fmt.Fprintf(w, `{"success":true,"result":"<html><title>404</title></html>","meta":{"status":404,"finalUrl":"https://example.com/gone"}}`)
+		case "https://example.com/empty":
+			_, _ = fmt.Fprintf(w, `{"success":true,"result":"","meta":{"status":410}}`)
+		case "https://example.com/float":
+			_, _ = fmt.Fprintf(w, `{"success":true,"result":"<html></html>","meta":{"status":404.0}}`)
+		case "https://example.com/busy":
+			// the target's own 429, not Cloudflare's rate limit, so it is not retried
+			_, _ = fmt.Fprintf(w, `{"success":true,"result":"<html></html>","meta":{"status":429}}`)
+		}
+	}))
+	defer ts.Close()
+
+	tests := []struct {
+		name       string
+		url        string
+		wantURL    string // URL in the error, empty when no error is expected
+		wantCode   int
+		wantStatus string
+	}{
+		{name: "200 is returned", url: "https://example.com/ok"},
+		{name: "no meta is returned as before", url: "https://example.com/no-meta"},
+		{name: "404 after redirect reports the final url", url: "https://example.com/moved",
+			wantURL: "https://example.com/gone", wantCode: 404, wantStatus: "404 Not Found"},
+		{name: "410 with empty result and no final url", url: "https://example.com/empty",
+			wantURL: "https://example.com/empty", wantCode: 410, wantStatus: "410 Gone"},
+		{name: "status sent as a float", url: "https://example.com/float",
+			wantURL: "https://example.com/float", wantCode: 404, wantStatus: "404 Not Found"},
+		{name: "target 429 is not retried", url: "https://example.com/busy",
+			wantURL: "https://example.com/busy", wantCode: 429, wantStatus: "429 Too Many Requests"},
+	}
+
+	retriever := &CloudflareRetriever{AccountID: "a", APIToken: "t", BaseURL: ts.URL, Timeout: 5 * time.Second,
+		MaxRetries: 2, RetryDelay: time.Millisecond}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls.Store(0)
+			result, err := retriever.Retrieve(context.Background(), tt.url)
+			assert.Equal(t, int32(1), calls.Load(), "one request to cloudflare")
+			if tt.wantCode == 0 {
+				require.NoError(t, err)
+				assert.Equal(t, testHTML, string(result.Body))
+				return
+			}
+			assert.Nil(t, result)
+			statusErr, ok := errors.AsType[*TargetStatusError](err)
+			require.True(t, ok, "want *TargetStatusError, got %T: %v", err, err)
+			assert.Equal(t, TargetStatusError{URL: tt.wantURL, Code: tt.wantCode, Status: tt.wantStatus}, *statusErr)
 		})
 	}
 }
