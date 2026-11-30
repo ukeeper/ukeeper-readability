@@ -9,6 +9,7 @@ import (
 	"html/template"
 	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -66,21 +67,97 @@ func TestServer_FileServer(t *testing.T) {
 
 func TestServer_Shutdown(t *testing.T) {
 	srv := Server{}
-	done := make(chan bool)
 	ctx, cancel := context.WithCancel(context.Background())
-
-	// without waiting for channel close at the end goroutine will stay alive after test finish
-	// which would create data race with next test
-	go func() {
-		time.Sleep(200 * time.Millisecond)
-		cancel()
-		close(done)
-	}()
+	time.AfterFunc(200*time.Millisecond, cancel)
 
 	st := time.Now()
-	srv.Run(ctx, "127.0.0.1", 0, "../web")
-	assert.Less(t, time.Since(st), time.Second, "should take about 100ms")
-	<-done
+	require.NoError(t, srv.Run(ctx, "127.0.0.1", 0, "../web"))
+	assert.Less(t, time.Since(st), time.Second, "should take about 200ms")
+}
+
+func TestServer_RunListenError(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	srv := Server{}
+	err = srv.Run(context.Background(), "127.0.0.1", port, "../web")
+	require.Error(t, err, "a port in use stops Run with an error")
+	assert.Contains(t, err.Error(), "address already in use")
+}
+
+func TestServer_ShutdownWaitsForInFlightRequest(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := ln.Addr().(*net.TCPAddr).Port
+	require.NoError(t, ln.Close())
+
+	retriever := &slowRetriever{started: make(chan struct{}), release: make(chan struct{})}
+	srv := Server{Readability: extractor.UReadability{TimeOut: 30 * time.Second, SnippetSize: 300,
+		Rules: newRulesStoreMock(), Retriever: retriever}}
+	ctx, cancel := context.WithCancel(context.Background())
+	runErr := make(chan error, 1)
+	go func() { runErr <- srv.Run(ctx, "127.0.0.1", port, "../web") }()
+
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	require.Eventually(t, func() bool {
+		resp, pingErr := http.Get(baseURL + "/ping")
+		if pingErr != nil {
+			return false
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	}, 5*time.Second, 10*time.Millisecond, "server is up")
+
+	type result struct {
+		code int
+		err  error
+	}
+	resCh := make(chan result, 1)
+	go func() {
+		resp, getErr := http.Get(baseURL + "/api/content/v1/parser?url=" + url.QueryEscape("http://example.com/article"))
+		if getErr != nil {
+			resCh <- result{err: getErr}
+			return
+		}
+		_ = resp.Body.Close()
+		resCh <- result{code: resp.StatusCode}
+	}()
+
+	select {
+	case <-retriever.started: // the request is in the handler
+	case res := <-resCh:
+		t.Fatalf("request finished before reaching the retriever: code=%d, err=%v", res.code, res.err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("request didn't reach the retriever")
+	}
+	cancel()
+	select {
+	case err = <-runErr:
+		t.Fatalf("Run returned while a request was in flight, err=%v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(retriever.release)
+
+	res := <-resCh
+	require.NoError(t, res.err, "the in-flight request gets its answer")
+	assert.Equal(t, http.StatusOK, res.code)
+	require.NoError(t, <-runErr)
+}
+
+// slowRetriever signals started when Retrieve is called and answers only after release is closed
+type slowRetriever struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (r *slowRetriever) Retrieve(_ context.Context, reqURL string) (*extractor.RetrieveResult, error) {
+	close(r.started)
+	<-r.release
+	body := "<html><head><title>Slow</title></head><body><article><p>" + strings.Repeat("Some article text. ", 50) +
+		"</p></article></body></html>"
+	return &extractor.RetrieveResult{Body: []byte(body), URL: reqURL, Header: http.Header{"Content-Type": {"text/html"}}}, nil
 }
 
 func TestServer_WrongAuth(t *testing.T) {
