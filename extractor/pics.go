@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -44,7 +45,8 @@ func (f *UReadability) extractPics(ctx context.Context, iselect *goquery.Selecti
 	sem := make(chan struct{}, maxConcurrentImageFetch)
 
 	iselect.Each(func(_ int, s *goquery.Selection) {
-		if im, exists := s.Attr("src"); exists {
+		// a data: or other non-http source is a lazy-load placeholder, never the article's picture
+		if im, exists := s.Attr("src"); exists && (strings.HasPrefix(im, "http://") || strings.HasPrefix(im, "https://")) {
 			wg.Go(func() {
 				// acquire a slot, but give up if the overall budget is already spent
 				select {

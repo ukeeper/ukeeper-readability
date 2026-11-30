@@ -182,6 +182,9 @@ func (f *UReadability) parse(ctx context.Context, reqURL, body string, rb *Respo
 		rb.Image = im
 		rb.AllImages = allImages
 	}
+	if rb.Image == "" {
+		rb.Image = metaImage(dbody, finalURL)
+	}
 
 	log.Printf("[INFO] completed for %s, url=%s", rb.Title, rb.URL)
 	return rb, nil
@@ -198,6 +201,34 @@ func hasArticle(html string) bool {
 		return false
 	}
 	return doc.Find("img, picture, video, audio, iframe, embed, object, svg").Length() > 0
+}
+
+// metaImage returns the page's declared preview image (og:image, also when declared with name=, twitter:image or
+// link rel=image_src) as an absolute http(s) URL, or an empty string when the page declares none. it is the lead
+// image for an article whose extracted content holds no picture.
+func metaImage(doc *goquery.Document, base *url.URL) string {
+	for _, sel := range []string{
+		`meta[property="og:image"]`, `meta[property="og:image:url"]`, `meta[property="og:image:secure_url"]`,
+		`meta[name="og:image"]`,
+		`meta[name="twitter:image"]`, `meta[name="twitter:image:src"]`, `link[rel~="image_src"]`,
+	} {
+		attr := "content"
+		if strings.HasPrefix(sel, "link") {
+			attr = "href"
+		}
+		for _, node := range doc.Find(sel).EachIter() {
+			val := strings.TrimSpace(node.AttrOr(attr, ""))
+			if val == "" {
+				continue
+			}
+			u, err := base.Parse(val)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+				continue
+			}
+			return u.String()
+		}
+	}
+	return ""
 }
 
 // extractWithSelector returns the inner HTML of every element matching the selector, one per line, so the text
