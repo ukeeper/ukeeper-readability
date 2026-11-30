@@ -50,7 +50,7 @@ Optional OpenAI flags, all in the `--openai.*` group: `api-key` / `OPENAI_API_KE
 2. Take the charset from a byte order mark, the Content-Type header or a `<meta>` tag, in that order, and convert to UTF-8; a page that declares no known charset is kept as is (`toUtf8` in `extractor/text.go`)
 3. Look up custom CSS selector rule from MongoDB by domain; a rule with non-blank `match_url` entries applies only to URLs containing one of them (`Rule.MatchesURL`)
 4. If rule found → extract via goquery CSS selector, minus the elements matching its `excludes` selectors; if fails → fall back to general parser
-5. If no rule → use `go-readability` general parser; on Substack pages the footnotes it drops, with their pictures, are appended to rich content under "Notes" (`extractor/footnotes.go`)
+5. If no rule → general parser: `codeberg.org/readeck/go-readability/v2` (a port of Mozilla Readability.js), with the page prepared first (`prepareForReadeck`: `aria-hidden` removed from paragraphs and iframes, since some sites hide the article that way until a script runs; a paragraph or div with no text that holds video, audio or an iframe becomes a figure, which readeck keeps) and every embed kept, not only known video sites; on Substack posts with footnotes, and when readeck finds no article, the older `mauidude/go-readability`; when readeck's article has under 250 characters of text (a page that hides its article until a script shows it), the longer of the two. On those Substack posts the footnotes it drops, with their pictures, are appended to rich content under "Notes" (`extractor/footnotes.go`)
 6. Normalize relative links to absolute, extract images concurrently (pick largest as lead image)
 
 ## Key Conventions
