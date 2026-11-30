@@ -211,7 +211,7 @@ func (f *UReadability) getContent(_ context.Context, body, reqURL string, rule *
 			return "", "", err
 		}
 		content, rich = doc.ContentWithHTML()
-		return content, rich, nil
+		return content, appendSubstackFootnotes(body, rich), nil
 	}
 
 	// custom rules parser
