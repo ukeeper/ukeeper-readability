@@ -26,7 +26,7 @@ func TestMain(m *testing.M) {
 }
 
 func runTests(m *testing.M) int {
-	mc, err := containers.NewMongoTestContainerE(context.Background(), 5)
+	mc, err := containers.NewMongoTestContainerE(context.Background(), 9)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "can't start mongo container: %v\n", err)
 		return 1

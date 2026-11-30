@@ -4,6 +4,10 @@
 
 `docker-compose up` will leave you with working ukeeper-readability service (both API and frontend) running on <http://localhost:8080>.
 
+### Upgrading MongoDB
+
+`docker-compose.yml` runs MongoDB 9.0, which can't open a data directory left by an older release directly: MongoDB upgrades one major release at a time and reaches 9.0 only from 8.0 or 8.3. Check the running release with `db.version()`, then step through every major release after it; from 5.0, the release this file used before, that is 6.0, 7.0, 8.0 and 9.0. Before each step, set `featureCompatibilityVersion` to the release that is running, for example `db.adminCommand({setFeatureCompatibilityVersion: "6.0"})` on 6.0; from 7.0 on, add `confirm: true`. Each release's notes in the [MongoDB manual](https://www.mongodb.com/docs/manual/release-notes/) describe its upgrade step. The database holds the rules and a cache of summaries; the cache can be dropped.
+
 ### Configuration
 
 | Command line | Environment     | Default        | Description                                           |
