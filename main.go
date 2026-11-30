@@ -109,14 +109,10 @@ func main() {
 		log.Printf("[INFO] OpenAI summaries enabled, model=%s", opts.OpenAI.Model)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() { // catch signal and invoke graceful termination
-		stop := make(chan os.Signal, 1)
-		signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
-		<-stop
-		log.Print("[WARN] interrupt signal")
-		cancel()
-	}()
-
-	srv.Run(ctx, opts.Address, opts.Port, opts.FrontendDir)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	err = srv.Run(ctx, opts.Address, opts.Port, opts.FrontendDir)
+	stop()
+	if err != nil {
+		log.Fatalf("[ERROR] %v", err)
+	}
 }

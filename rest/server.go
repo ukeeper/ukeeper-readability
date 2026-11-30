@@ -26,6 +26,9 @@ import (
 
 const writeTimeout = 150 * time.Second
 
+// shutdownTimeout is how long Run waits for in-flight requests after its context is canceled; a var so tests can shorten it
+var shutdownTimeout = 10 * time.Second
+
 // openAIBudget caps extraction plus OpenAI calls per request, so the response is written
 // before writeTimeout drops the connection; a var so tests can shorten it
 var openAIBudget = writeTimeout - 10*time.Second
@@ -44,8 +47,10 @@ type Server struct {
 // JSON is a map alias, just for convenience
 type JSON map[string]any
 
-// Run the listen and request's router, activate rest server
-func (s *Server) Run(ctx context.Context, address string, port int, frontendDir string) {
+// Run the listen and request's router, activate rest server. It blocks until ctx is canceled, then waits up to
+// shutdownTimeout for in-flight requests to finish. It returns the error that stopped the listener, or a
+// shutdown error, and nil after a clean shutdown
+func (s *Server) Run(ctx context.Context, address string, port int, frontendDir string) error {
 	log.Printf("[INFO] activate rest server on %s:%d", address, port)
 
 	_ = os.Mkdir(filepath.Join(frontendDir, "components"), 0o700)
@@ -66,16 +71,27 @@ func (s *Server) Run(ctx context.Context, address string, port int, frontendDir 
 		WriteTimeout: writeTimeout,
 		IdleTimeout:  30 * time.Second,
 	}
-	go func() {
-		// shutdown on context cancellation
-		<-ctx.Done()
-		if err := httpServer.Shutdown(ctx); err != nil {
-			log.Printf("[DEBUG] http shutdown error, %s", err)
-		}
-		log.Print("[DEBUG] http server shutdown completed")
-	}()
+	listenErr := make(chan error, 1)
+	go func() { listenErr <- httpServer.ListenAndServe() }()
 
-	log.Printf("[WARN] http server terminated, %s", httpServer.ListenAndServe())
+	select {
+	case err := <-listenErr:
+		return fmt.Errorf("http server on %s: %w", httpServer.Addr, err)
+	case <-ctx.Done():
+	}
+
+	log.Print("[INFO] shutting down http server")
+	// ctx is already canceled, so the wait for in-flight requests gets a fresh deadline
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("http server shutdown: %w", err)
+	}
+	if err := <-listenErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("http server on %s: %w", httpServer.Addr, err)
+	}
+	log.Print("[INFO] http server shutdown completed")
+	return nil
 }
 
 func (s *Server) routes(frontendDir string) http.Handler {
