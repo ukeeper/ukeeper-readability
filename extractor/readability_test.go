@@ -185,9 +185,23 @@ func TestNormalizeLinks(t *testing.T) {
 }
 
 func TestNormalizeLinksIssue(t *testing.T) {
-	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
-	_, err := lr.Extract(context.Background(), "https://git-scm.com/book/en/v2/Git-Tools-Submodules")
+	// a relative link that is a prefix of another one ("submodules", "submodules-advanced", "submodules.png") is made
+	// absolute on its own, without rewriting part of the longer ones
+	page, err := os.ReadFile("testdata/prefix-links.html")
 	require.NoError(t, err)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(page)
+	}))
+	defer ts.Close()
+
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	rb, err := lr.Extract(context.Background(), ts.URL+"/book/en/v2/git-tools")
+	require.NoError(t, err, "%v", err)
+	assert.Contains(t, rb.Rich, `href="`+ts.URL+`/book/en/v2/submodules"`)
+	assert.Contains(t, rb.Rich, `href="`+ts.URL+`/book/en/v2/submodules-advanced"`)
+	assert.Contains(t, rb.Rich, `href="`+ts.URL+`/book/en/v1/submodules"`)
+	assert.Contains(t, rb.Rich, `src="`+ts.URL+`/book/en/v2/submodules.png"`)
+	assert.Contains(t, rb.AllLinks, ts.URL+"/book/en/v2/submodules-advanced")
 }
 
 func TestExtractByRule(t *testing.T) {

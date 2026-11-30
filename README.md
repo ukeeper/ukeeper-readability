@@ -68,7 +68,7 @@ Summary generation requires the server token to be set and an OpenAI API key. Su
 
 ### Running tests
 
-To run the full test suite, you need MongoDB running without authorisation on port 27017. To start such Mongo instance, check comments in `docker-compose.yaml` file and run Mongo according to them.
+The `datastore` tests start MongoDB in a container through testcontainers, so they need Docker. `main_test.go` also needs MongoDB running without authorisation on `localhost:27017`, for example `docker run --rm -p 127.0.0.1:27017:27017 mongo:9.0`, and runs only when `ENABLE_MONGO_TESTS` is set, to any value.
 
 Command to run full test suite would be:
 
