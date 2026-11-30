@@ -1,4 +1,4 @@
-// Package extractor uses readeck/go-readability, mauidude/go-readability and local rules to get articles
+// Package extractor uses readeck/go-readability and local rules to get articles
 package extractor
 
 import (
@@ -15,7 +15,6 @@ import (
 	readeck "codeberg.org/readeck/go-readability/v2"
 	"github.com/PuerkitoBio/goquery"
 	log "github.com/go-pkgz/lgr"
-	"github.com/mauidude/go-readability"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
@@ -154,12 +153,7 @@ func (f *UReadability) fetch(ctx context.Context, reqURL string, rule *datastore
 
 // parse extracts the article from the fetched body into rb, using the rule when it is given
 func (f *UReadability) parse(ctx context.Context, reqURL, body string, rb *Response, rule *datastore.Rule) (*Response, error) {
-	var err error
-	rb.Content, rb.Rich, err = f.getContent(ctx, body, rb.URL, rule)
-	if err != nil {
-		log.Printf("[WARN] failed to parse %s, error=%v", reqURL, err)
-		return nil, err
-	}
+	rb.Content, rb.Rich = f.getContent(ctx, body, rb.URL, rule)
 
 	dbody, err := goquery.NewDocumentFromReader(strings.NewReader(body))
 	if err != nil {
@@ -273,8 +267,9 @@ func extractWithSelector(body, selector string, excludes []string) (string, erro
 	return strings.Join(parts, "\n"), nil
 }
 
-// minReadeckText is the length of text, in characters, below which readeck's article is checked against the older
-// parser's: a page that keeps its article hidden can leave readeck with a placeholder or a caption
+// minReadeckText is the length of text, in characters, below which readeck parses the page again with its hidden
+// elements shown: a page that keeps its article hidden until a script shows it can leave readeck with a
+// placeholder or a caption
 const minReadeckText = 250
 
 // textLen returns the length of the text of an html fragment, in characters, with each run of whitespace counted
@@ -283,33 +278,7 @@ func textLen(h string) int {
 	return utf8.RuneCountInString(strings.TrimSpace(reSpaces.ReplaceAllString(htmlText(h), " ")))
 }
 
-// parseOlder extracts the article with mauidude/go-readability. on a Substack post the footnote references are
-// hidden from it and put back, and the footnotes it drops are appended
-func parseOlder(body string) (content, rich string, err error) {
-	parsed, anchors := hideSubstackFootnoteAnchors(body)
-	if len(anchors) > 0 {
-		// the page with placeholders is parsed in one pass: the parser's retries, for a short article,
-		// keep the references themselves, so a short article is parsed again from the page as it is
-		hidden, herr := readability.NewDocument(parsed)
-		if herr != nil {
-			return "", "", herr
-		}
-		retryLength := hidden.RetryLength
-		hidden.RetryLength = 0
-		content, rich = hidden.ContentWithHTML()
-		if len(strings.TrimSpace(content)) >= retryLength {
-			return content, appendSubstackFootnotes(body, restoreSubstackFootnoteAnchors(rich, anchors)), nil
-		}
-	}
-	doc, err := readability.NewDocument(body)
-	if err != nil {
-		return "", "", err
-	}
-	content, rich = doc.ContentWithHTML()
-	return content, appendSubstackFootnotes(body, rich), nil
-}
-
-// reAnyEmbed makes readeck keep every embed, as the older parser did, and not only those of the video sites it knows;
+// reAnyEmbed makes readeck keep every embed, and not only those of the video sites it knows;
 // readeck matches it against the embed's attribute values
 var reAnyEmbed = regexp.MustCompile(`.`)
 
@@ -325,7 +294,7 @@ func prepareForReadeck(n *html.Node) {
 		if n.DataAtom == atom.P || n.DataAtom == atom.Iframe {
 			attrs := n.Attr[:0]
 			for _, a := range n.Attr {
-				if a.Key != "aria-hidden" {
+				if a.Key != ariaHidden {
 					attrs = append(attrs, a)
 				}
 			}
@@ -363,16 +332,48 @@ func hasText(n *html.Node) bool {
 	return false
 }
 
+// ariaHidden is the attribute that hides an element from screen readers, and from readeck
+const ariaHidden = "aria-hidden"
+
+// hiddenStyle matches an inline style that hides its element
+var hiddenStyle = regexp.MustCompile(`(?i)display\s*:\s*none|visibility\s*:\s*hidden`)
+
+// showHidden removes what hides an element from readeck: the hidden and aria-hidden attributes, and an inline style
+// with display:none or visibility:hidden. readeck drops styles from its article, so the whole style goes
+func showHidden(n *html.Node) {
+	if n.Type == html.ElementNode {
+		attrs := n.Attr[:0]
+		for _, a := range n.Attr {
+			if a.Key == "hidden" || a.Key == ariaHidden || (a.Key == "style" && hiddenStyle.MatchString(a.Val)) {
+				continue
+			}
+			attrs = append(attrs, a)
+		}
+		n.Attr = attrs
+	}
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		showHidden(c)
+	}
+}
+
 // readeckArticle returns the html of the article readeck finds in body, and false when it finds none, as on a
-// page with no text or one that keeps its text hidden until a script shows it. body is already utf-8, so it is
-// parsed here, which keeps readeck from guessing the charset again; relative links, srcset and poster
-// included, are resolved against pageURL
-func readeckArticle(body, pageURL string) (string, bool) {
+// page with no text. body is already utf-8, so it is parsed here, which keeps readeck from guessing the charset
+// again; relative links, srcset and poster included, are resolved against pageURL. the page is prepared with
+// prepareForReadeck and then with each of prepare, such as showHidden for a page that keeps its article hidden
+// until a script shows it. the footnotes of a Substack post are taken out of the page, to be added back by
+// appendSubstackFootnotes
+func readeckArticle(body, pageURL string, prepare ...func(*html.Node)) (string, bool) {
 	doc, err := html.Parse(strings.NewReader(body))
 	if err != nil {
 		return "", false
 	}
 	prepareForReadeck(doc)
+	for _, p := range prepare {
+		p(doc)
+	}
+	if strings.Contains(body, substackFootnoteMarker) {
+		goquery.NewDocumentFromNode(doc).Find(substackFootnoteSelector).Remove()
+	}
 	base, err := url.Parse(pageURL)
 	if err != nil {
 		base = nil
@@ -390,30 +391,55 @@ func readeckArticle(body, pageURL string) (string, bool) {
 	return b.String(), true
 }
 
+// mediaOnly returns the html of the page's article element, or else its body, without scripts and styles, when it
+// holds a picture, video or embed, and an empty string otherwise; icons drawn as svg do not count. it is for a page
+// on which readeck finds no text, such as a photo post, and leaves it to readeck to judge the text
+func mediaOnly(body string) string {
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(body))
+	if err != nil {
+		return ""
+	}
+	sel := doc.Find("article").First()
+	if sel.Length() == 0 {
+		sel = doc.Find("body")
+	}
+	sel.Find("script,style,noscript,template").Remove()
+	if sel.Find("img, picture, video, audio, iframe, embed, object").Length() == 0 {
+		return ""
+	}
+	h, err := sel.Html()
+	if err != nil {
+		return ""
+	}
+	return "<div>" + h + "</div>"
+}
+
 // getContent retrieves the article from raw body string: content is the html the caller turns into the article
 // text with getText, once; rich is the html returned in the response. pageURL is the page's address after
 // redirects, which the general parser resolves relative links against.
 // if rule is provided, it tries the custom rule first and falls back to the general parser on failure.
 // rule lookup for a given URL is done upstream in extractWithRules.
-func (f *UReadability) getContent(_ context.Context, body, pageURL string, rule *datastore.Rule) (content, rich string, err error) {
+func (f *UReadability) getContent(_ context.Context, body, pageURL string, rule *datastore.Rule) (content, rich string) {
 	// general parser
-	genParser := func(body, pageURL string) (content, rich string, err error) {
-		// a Substack post with footnotes goes to the older parser, whose footnote handling is made for it
-		if hasSubstackFootnotes(body) {
-			return parseOlder(body)
+	genParser := func(body, pageURL string) (content, rich string) {
+		page, anchors := hideSubstackFootnoteAnchors(body)
+		article, ok := readeckArticle(page, pageURL)
+		if !ok || textLen(article) < minReadeckText {
+			// readeck found nothing, or so little text that the article may be hidden on the page until a script
+			// shows it: the page is parsed again with its hidden elements shown, and the longer text wins
+			log.Printf("[DEBUG] little or no article found in %s by readeck, parsing it with hidden elements shown", pageURL)
+			if shown, sok := readeckArticle(page, pageURL, showHidden); sok && (!ok || textLen(shown) > textLen(article)) {
+				article, ok = shown, true
+			}
 		}
-		article, ok := readeckArticle(body, pageURL)
-		if ok && textLen(article) >= minReadeckText {
-			return article, article, nil
+		if !ok {
+			// readeck finds no article only on a page where it finds no text; pictures or video on it are kept as rich
+			log.Printf("[DEBUG] no article found in %s", pageURL)
+			return "", mediaOnly(body)
 		}
-		// readeck found nothing, or so little text that the article may be hidden on the page until a script
-		// shows it: the older parser gets a try, and the longer text wins
-		log.Printf("[DEBUG] little or no article found in %s by readeck, trying the older parser", pageURL)
-		content, rich, err = parseOlder(body)
-		if ok && (err != nil || textLen(content) <= textLen(article)) {
-			return article, article, nil
-		}
-		return content, rich, err
+		// the footnotes of a Substack post go to rich only, as the text of the article does not include them
+		article = restoreSubstackFootnoteAnchors(article, anchors)
+		return article, appendSubstackFootnotes(body, article)
 	}
 
 	// custom rules parser
@@ -432,8 +458,9 @@ func (f *UReadability) getContent(_ context.Context, body, pageURL string, rule 
 
 	if rule != nil {
 		log.Printf("[DEBUG] custom rule provided for %s: %v", pageURL, rule)
-		if content, rich, err = customParser(body, pageURL, *rule); err == nil {
-			return content, rich, nil
+		content, rich, err := customParser(body, pageURL, *rule)
+		if err == nil {
+			return content, rich
 		}
 		log.Printf("[WARN] custom extractor failed for %s, error=%v", pageURL, err) // back to general parser
 	}

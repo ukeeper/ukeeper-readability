@@ -86,7 +86,7 @@ func (f *UReadability) SuggestRule(ctx context.Context, reqURL string) (*Suggest
 		return nil, err
 	}
 
-	current, _, _ := f.getContent(ctx, body, reqURL, rule)
+	current, _ := f.getContent(ctx, body, reqURL, rule)
 	var excludes []string // the current rule's excludes, so a suggestion is compared with the current text like for like
 	if rule != nil {
 		excludes = rule.Excludes

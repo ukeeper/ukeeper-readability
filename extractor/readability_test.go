@@ -10,13 +10,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/PuerkitoBio/goquery"
-	"github.com/mauidude/go-readability"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/text/encoding/charmap"
@@ -395,8 +393,7 @@ func TestGetContentCustom(t *testing.T) {
 	require.NoError(t, err)
 	body := string(dataBytes)
 
-	content, rich, err := lr.getContent(context.Background(), body, ts.URL+"/2015/09/25/poiezdka-s-apple-maps/", rule)
-	require.NoError(t, err)
+	content, rich := lr.getContent(context.Background(), body, ts.URL+"/2015/09/25/poiezdka-s-apple-maps/", rule)
 	want, err := extractWithSelector(body, rule.Content, rule.Excludes)
 	require.NoError(t, err)
 	require.NotEmpty(t, want)
@@ -404,21 +401,12 @@ func TestGetContentCustom(t *testing.T) {
 	assert.Equal(t, want, rich)
 }
 
-// parseWithLibrary returns what the readability library alone extracts from the page, as master did
-func parseWithLibrary(t *testing.T, body string) (content, rich string) {
-	t.Helper()
-	doc, err := readability.NewDocument(body)
-	require.NoError(t, err)
-	return doc.ContentWithHTML()
-}
-
 func TestGetContentSubstackFootnotes(t *testing.T) {
 	data, err := os.ReadFile("testdata/substack-footnotes.html")
 	require.NoError(t, err)
 	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
 
-	content, rich, err := lr.getContent(context.Background(), string(data), "https://www.tracingwoodgrains.com/p/spitting-in-the-face-of-glaude", nil)
-	require.NoError(t, err)
+	content, rich := lr.getContent(context.Background(), string(data), "https://www.tracingwoodgrains.com/p/spitting-in-the-face-of-glaude", nil)
 
 	tests := []struct {
 		name string
@@ -448,12 +436,8 @@ func TestGetContentSubstackFootnotes(t *testing.T) {
 			"note %d leads back to its reference", i)
 	}
 
-	// apart from the references, the article is what the parser alone gives
-	anchor := regexp.MustCompile(`<a [^>]*data-component-name="FootnoteAnchorToDOM"[^>]*>\d+</a>`)
-	wantContent, wantRich := parseWithLibrary(t, string(data))
-	assert.Equal(t, wantContent, content, "text content is what the parser alone gives")
-	assert.Equal(t, strings.TrimSuffix(wantRich, "</div>"), anchor.ReplaceAllString(rich[:notes], ""),
-		"the article comes first, unchanged")
+	assert.NotContains(t, content, `data-component-name="FootnoteToDOM"`, "the notes are not in the text")
+	assert.Equal(t, strings.TrimSuffix(content, "</div>"), rich[:notes], "the article comes first, unchanged")
 	assert.Less(t, notes, strings.Index(rich, "f07be936"), "the footnote picture is in the notes")
 }
 
@@ -467,25 +451,54 @@ func TestGetContentSubstackReferenceInShortParagraph(t *testing.T) {
 		`<div class="footnote" data-component-name="FootnoteToDOM"><a class="footnote-number" href="#footnote-anchor-1" ` +
 		`id="footnote-1">1</a><div class="footnote-content"><p>The note.</p></div></div></div></article></body></html>`
 	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
-	_, rich, err := lr.getContent(context.Background(), page, "https://example.substack.com/p/post", nil)
-	require.NoError(t, err)
+	_, rich := lr.getContent(context.Background(), page, "https://example.substack.com/p/post", nil)
 	assert.Contains(t, rich, "Here is my short intro.", "the intro stays in the article")
 	assert.Contains(t, rich, `id="footnote-anchor-1">1</a> Read on.`, "with its reference")
 }
 
+func TestGetContentSubstackReferenceInOwnParagraph(t *testing.T) {
+	// a reference on its own after a figure: its paragraph has no other text, and readeck deletes empty paragraphs
+	article := strings.Repeat("The article itself says what it has to say in one paragraph of plain words here. ", 5)
+	page := `<html><head><title>Post</title></head><body><article class="post"><div class="body markup"><p>` + article +
+		`</p><figure><img src="https://example.com/a.png"></figure><p><a class="footnote-anchor" ` +
+		`data-component-name="FootnoteAnchorToDOM" href="#footnote-1" id="footnote-anchor-1">1</a></p><p>` + article + `</p>` +
+		`<div class="footnote" data-component-name="FootnoteToDOM"><a class="footnote-number" href="#footnote-anchor-1" ` +
+		`id="footnote-1">1</a><div class="footnote-content"><p>The note.</p></div></div></div></article></body></html>`
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	_, rich := lr.getContent(context.Background(), page, "https://example.substack.com/p/post", nil)
+	notes := strings.Index(rich, "<h2>Notes</h2>")
+	require.Positive(t, notes)
+	assert.Contains(t, rich[:notes], `id="footnote-anchor-1">1</a>`, "the reference the note leads back to")
+	assert.NotContains(t, rich, "ukeeper-anchor")
+}
+
+func TestGetContentSubstackReferenceEndsShortParagraph(t *testing.T) {
+	// readeck keeps a short paragraph next to the article only when its text ends a sentence; here the reference
+	// comes after the full stop
+	item := "<li><p>" + strings.Repeat("A long list item that says a lot, with commas, many of them, here. ", 6) + "</p></li>"
+	page := `<html><head><title>Post</title></head><body><article class="post"><div class="body markup">` +
+		`<p>Here is my short intro.<a class="footnote-anchor" data-component-name="FootnoteAnchorToDOM" ` +
+		`href="#footnote-1" id="footnote-anchor-1">1</a></p><ul>` + strings.Repeat(item, 10) + `</ul>` +
+		`<div class="footnote" data-component-name="FootnoteToDOM"><a class="footnote-number" href="#footnote-anchor-1" ` +
+		`id="footnote-1">1</a><div class="footnote-content"><p>The note.</p></div></div></div></article></body></html>`
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	_, rich := lr.getContent(context.Background(), page, "https://example.substack.com/p/post", nil)
+	assert.Contains(t, rich, `Here is my short intro.<a class="footnote-anchor"`, "the intro stays, with its reference")
+}
+
 func TestGetContentSubstackShortPost(t *testing.T) {
-	// a post too short for the parser's first pass is parsed as on master, whose retries keep the references
 	page := `<html><head><title>Post</title></head><body><div class="newsletter"><p>Subscribe, now.</p></div>` +
 		`<article class="post"><div class="body markup"><p>Red, tan, blue, gold, X.<a class="footnote-anchor" ` +
 		`data-component-name="FootnoteAnchorToDOM" href="#footnote-1" id="footnote-anchor-1">1</a> End.</p>` +
 		`<div class="footnote" data-component-name="FootnoteToDOM"><a class="footnote-number" href="#footnote-anchor-1" ` +
 		`id="footnote-1">1</a><div class="footnote-content"><p>The note.</p></div></div></div></article></body></html>`
 	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
-	content, rich, err := lr.getContent(context.Background(), page, "https://example.substack.com/p/post", nil)
-	require.NoError(t, err)
-	wantContent, wantRich := parseWithLibrary(t, page)
-	assert.Equal(t, wantContent, content, "text content is what the parser alone gives")
-	assert.Equal(t, appendSubstackFootnotes(page, wantRich), rich, "rich is the parser's own with the notes appended")
+	content, rich := lr.getContent(context.Background(), page, "https://example.substack.com/p/post", nil)
+	assert.Contains(t, content, `Red, tan, blue, gold, X.<a class="footnote-anchor" data-component-name="FootnoteAnchorToDOM" `+
+		`href="#footnote-1" id="footnote-anchor-1">1</a> End.`, "the text keeps its reference")
+	assert.NotContains(t, content, "The note.")
+	assert.Equal(t, appendSubstackFootnotes(page, content), rich, "rich is the article with the notes appended")
+	assert.Equal(t, 1, strings.Count(rich, "The note."))
 }
 
 func TestSubstackFootnoteAnchors(t *testing.T) {
@@ -505,11 +518,11 @@ func TestSubstackFootnoteAnchors(t *testing.T) {
 		ref2 := `<a data-component-name="FootnoteAnchorToDOM" href="#footnote-2" id="footnote-anchor-2">2</a>`
 		got, anchors := hideSubstackFootnoteAnchors(`<p>a` + ref1 + `b` + ref2 + `</p>`)
 		assert.Equal(t, []string{ref1, ref2}, anchors)
-		assert.Contains(t, got, `<p>a<span id="ukeeper-anchor-0"></span>b<span id="ukeeper-anchor-1"></span></p>`)
-		assert.NotContains(t, got, "<a", "no link left for the parser to score")
-		rich := `<div><span data-x="1" id="ukeeper-anchor-1"></span><p>x<span id="ukeeper-anchor-0"></span>` +
-			`<span id="ukeeper-anchor-1"></span></p></div>`
-		assert.Equal(t, `<div><span data-x="1" id="ukeeper-anchor-1"></span><p>x`+ref1+ref2+`</p></div>`,
+		assert.Contains(t, got, `<p>a<span id="ukeeper-anchor-0">.</span>b<span id="ukeeper-anchor-1">.</span></p>`)
+		assert.NotContains(t, got, "<a", "no link left for readeck to score")
+		rich := `<div><span data-x="1" id="ukeeper-anchor-1">.</span><p>x<span id="ukeeper-anchor-0">.</span>` +
+			`<span id="ukeeper-anchor-1">.</span></p></div>`
+		assert.Equal(t, `<div><span data-x="1" id="ukeeper-anchor-1">.</span><p>x`+ref1+ref2+`</p></div>`,
 			restoreSubstackFootnoteAnchors(rich, anchors), "only the placeholders themselves are replaced")
 	})
 }
@@ -524,8 +537,7 @@ func TestGetContentSubstackLongFootnote(t *testing.T) {
 </div></div></article></body></html>`
 	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
 
-	content, rich, err := lr.getContent(context.Background(), page, "https://example.substack.com/p/post", nil)
-	require.NoError(t, err)
+	content, rich := lr.getContent(context.Background(), page, "https://example.substack.com/p/post", nil)
 	notes := strings.Index(rich, "<h2>Notes</h2>")
 	require.Positive(t, notes)
 	assert.Contains(t, rich[:notes], "The article itself says", "the post body is the article")
@@ -546,8 +558,7 @@ func TestGetContentWithoutSubstackFootnotes(t *testing.T) {
 		t.Run(filepath.Base(f), func(t *testing.T) {
 			data, err := os.ReadFile(f)
 			require.NoError(t, err)
-			content, rich, err := lr.getContent(context.Background(), string(data), "http://example.com/p", nil)
-			require.NoError(t, err)
+			content, rich := lr.getContent(context.Background(), string(data), "http://example.com/p", nil)
 			want, ok := readeckArticle(string(data), "http://example.com/p")
 			require.True(t, ok)
 			assert.Equal(t, want, content)
@@ -556,17 +567,75 @@ func TestGetContentWithoutSubstackFootnotes(t *testing.T) {
 	}
 }
 
-func TestGetContentFallsBackToOlderParser(t *testing.T) {
+func TestGetContentShowsHiddenArticle(t *testing.T) {
 	// the article is hidden until a script shows it; readeck skips hidden elements and finds nothing
 	text := strings.Repeat("Words of the article, with commas, many of them. ", 20)
-	page := `<html><body><div style="visibility:hidden"><article><p>` + text + `</p></article></div></body></html>`
 	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
-	content, rich, err := lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	for _, wrapper := range []string{`<div style="visibility:hidden">`, `<div style="opacity:0; DISPLAY: none">`,
+		`<div hidden>`, `<div aria-hidden="true">`} {
+		t.Run(wrapper, func(t *testing.T) {
+			page := `<html><body>` + wrapper + `<article><p>` + text + `</p></article></div></body></html>`
+			_, ok := readeckArticle(page, "http://example.com/p")
+			require.False(t, ok, "readeck alone finds no article")
+			content, rich := lr.getContent(context.Background(), page, "http://example.com/p", nil)
+			assert.Contains(t, content, "Words of the article")
+			assert.Equal(t, content, rich)
+		})
+	}
+}
+
+func TestParseNoArticle(t *testing.T) {
+	// a page without an article gives empty content, and the response still carries the page's title
+	f := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	rb, err := f.parse(context.Background(), "http://example.com/p", `<html><head><title>T</title></head><body></body></html>`,
+		&Response{URL: "http://example.com/p"}, nil)
 	require.NoError(t, err)
-	wantContent, wantRich := parseWithLibrary(t, page)
-	assert.Equal(t, wantContent, content, "the older parser's content")
-	assert.Equal(t, wantRich, rich, "the older parser's rich content")
-	assert.Contains(t, content, "Words of the article")
+	assert.Equal(t, "T", rb.Title)
+	assert.Empty(t, rb.Content)
+	assert.Empty(t, rb.Rich)
+}
+
+func TestParseMediaOnlyPage(t *testing.T) {
+	// a photo post without text: readeck finds no article, and the picture is still the page's content
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("not really a picture"))
+	}))
+	defer ts.Close()
+	f := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	page := `<html><head><title>Photo</title><script>track()</script></head><body><article><img src="/photo.jpg">` +
+		`<script>more()</script></article></body></html>`
+	rb, err := f.parse(context.Background(), ts.URL+"/p", page, &Response{URL: ts.URL + "/p"}, nil)
+	require.NoError(t, err)
+	assert.Empty(t, rb.Content)
+	assert.Contains(t, rb.Rich, ts.URL+"/photo.jpg")
+	assert.NotContains(t, rb.Rich, "track()")
+	assert.NotContains(t, rb.Rich, "more()")
+
+	// readeck leaves out a heading close to the title, by words, and a footer and a button, and then finds no text
+	page = `<html><head><title>Photo 12</title><meta property="og:title" content="Sunset over the bay"></head><body>` +
+		"<article><h1>Sunset over\n\tthe bay!</h1>" + `<img src="/photo.jpg"><button>Share</button></article>` +
+		`<footer><p>(c) 2026 Example</p></footer></body></html>`
+	rb, err = f.parse(context.Background(), ts.URL+"/p", page, &Response{URL: ts.URL + "/p"}, nil)
+	require.NoError(t, err)
+	assert.Contains(t, rb.Rich, ts.URL+"/photo.jpg", "the picture of a post whose only text repeats its title")
+}
+
+func TestMediaOnly(t *testing.T) {
+	tests := []struct{ name, body, want string }{
+		{name: "picture without text", body: `<html><body><div><img src="/a.png"></div></body></html>`,
+			want: `<div><div><img src="/a.png"/></div></div>`},
+		{name: "the article element when there is one", body: `<html><body><img src="/logo.png"><article>` +
+			`<video src="/v.mp4"></video></article></body></html>`, want: `<div><video src="/v.mp4"></video></div>`},
+		{name: "text readeck left out stays", body: `<html><body><img src="/a.png"><footer>(c) 2026</footer></body></html>`,
+			want: `<div><img src="/a.png"/><footer>(c) 2026</footer></div>`},
+		{name: "svg icons only", body: `<html><body><svg viewBox="0 0 1 1"><path d="M0 0"></path></svg><p>Allow cookies?</p></body></html>`},
+		{name: "nothing", body: `<html><body></body></html>`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, mediaOnly(tt.body))
+		})
+	}
 }
 
 func TestAppendSubstackFootnotes(t *testing.T) {
@@ -769,8 +838,7 @@ func TestGetContentHiddenArticleBehindPlaceholder(t *testing.T) {
 	page := `<html><body><template id="B:0"></template><div style="opacity:0.001;position:absolute">x</div>` +
 		`<div hidden id="S:2"><article><p>` + text + `</p><p>` + text + `</p></article></div></body></html>`
 	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
-	content, rich, err := lr.getContent(context.Background(), page, "http://example.com/p", nil)
-	require.NoError(t, err)
+	content, rich := lr.getContent(context.Background(), page, "http://example.com/p", nil)
 	assert.Contains(t, content, "Words of the article")
 	assert.Contains(t, rich, "Words of the article")
 }
@@ -778,9 +846,8 @@ func TestGetContentHiddenArticleBehindPlaceholder(t *testing.T) {
 func TestGetContentKeepsShortReadeckArticle(t *testing.T) {
 	page := `<html><body><nav><a href="/">Home</a></nav><article><p>One short note, and that is all.</p></article></body></html>`
 	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
-	content, rich, err := lr.getContent(context.Background(), page, "http://example.com/p", nil)
-	require.NoError(t, err)
-	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article: the older parser has no more text")
+	content, rich := lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article: showing hidden elements adds no text")
 	assert.Equal(t, rich, content)
 	assert.Contains(t, rich, "One short note, and that is all.")
 }
@@ -799,8 +866,7 @@ func TestGetContentShowsAriaHiddenParagraphs(t *testing.T) {
 	page := `<html><body><article><p>` + visible + `</p><p aria-hidden="true" class="kiosq-b">` + hidden +
 		`</p><p aria-hidden="true" class="kiosq-b">` + hidden + `</p></article></body></html>`
 	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
-	_, rich, err := lr.getContent(context.Background(), page, "http://example.com/p", nil)
-	require.NoError(t, err)
+	_, rich := lr.getContent(context.Background(), page, "http://example.com/p", nil)
 	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
 	assert.Contains(t, rich, "A later paragraph waits for a script")
 }
@@ -812,8 +878,7 @@ func TestGetContentKeepsMediaParagraphs(t *testing.T) {
 		`</p><div class="media"><figure><div class="frame"><video src="https://example.com/b.mp4"></video></div></figure></div><p>` +
 		text + `</p><p>Text with a clip <video src="https://example.com/c.mp4"></video> in the middle of it.</p></article></body></html>`
 	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
-	_, rich, err := lr.getContent(context.Background(), page, "http://example.com/p", nil)
-	require.NoError(t, err)
+	_, rich := lr.getContent(context.Background(), page, "http://example.com/p", nil)
 	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
 	assert.Contains(t, rich, `src="https://example.com/a.mp4"`)
 	assert.Contains(t, rich, `src="https://example.com/a.mp3"`)
@@ -831,8 +896,7 @@ func TestGetContentKeepsEmbeds(t *testing.T) {
 		`iframely-embed"><div class="iframely-responsive"><iframe allowfullscreen src="//iframe.example.com/OUsXa7yp" ` +
 		`title="A clip"></iframe></div></div></div></div></section><p>` + text + `</p></article></body></html>`
 	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
-	_, rich, err := lr.getContent(context.Background(), page, "https://example.com/post/", nil)
-	require.NoError(t, err)
+	_, rich := lr.getContent(context.Background(), page, "https://example.com/post/", nil)
 	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
 	assert.Contains(t, rich, "embeds.example.com/chart?id=1", "an embed of a site readeck does not know, in text-less divs")
 	assert.Contains(t, rich, `src="/demos/game.html"`, "an embed hidden from screen readers, with a relative address")
