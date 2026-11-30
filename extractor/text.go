@@ -3,6 +3,7 @@ package extractor
 import (
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	log "github.com/go-pkgz/lgr"
@@ -39,14 +40,18 @@ func (f *UReadability) getText(content, title string) string {
 	return cleanText
 }
 
-// get snippet from clean text content
+// get snippet from clean text content. text longer than SnippetSize runes is cut at the last space
+// before the limit and gets " ..." appended; shorter text is returned whole
 func (f *UReadability) getSnippet(cleanText string) string {
 	cleanText = strings.ReplaceAll(cleanText, "\n", " ")
-	size := min(len([]rune(cleanText)), f.SnippetSize)
-	snippet := []rune(cleanText)[:size]
+	runes := []rune(cleanText)
+	if len(runes) <= f.SnippetSize {
+		return cleanText
+	}
+	snippet := runes[:f.SnippetSize]
 	// go back in snippet and found first space
-	for i := len(snippet) - 1; i >= 0; i-- {
-		if snippet[i] == ' ' {
+	for i, s := range slices.Backward(snippet) {
+		if s == ' ' {
 			snippet = snippet[:i]
 			break
 		}

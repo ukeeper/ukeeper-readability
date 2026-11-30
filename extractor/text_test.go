@@ -40,10 +40,13 @@ func TestGetSnippet(t *testing.T) {
 		text string
 		want string
 	}{
-		{name: "short text", text: "hello", want: "hello ..."},
+		{name: "short text", text: "hello", want: "hello"},
+		{name: "short text keeps last word", text: "Короткий текст без", want: "Короткий текст без"},
+		{name: "exactly the limit", text: "hello world this is!", want: "hello world this is!"},
 		{name: "truncates at word boundary", text: "hello world this is a long text", want: "hello world this is ..."},
 		{name: "replaces newlines", text: "hello\nworld this is longer text", want: "hello world this is ..."},
-		{name: "empty", text: "", want: " ..."},
+		{name: "cyrillic counted in runes", text: "раз два три четыре пять шесть", want: "раз два три четыре ..."},
+		{name: "empty", text: "", want: ""},
 	}
 
 	for _, tt := range tests {
