@@ -862,6 +862,29 @@ func TestServer_Preview(t *testing.T) {
 	assert.Contains(t, string(b), "Failed to parse form")
 }
 
+func TestServer_PreviewAppliesExcludes(t *testing.T) {
+	ts, _ := startupT(t)
+	defer ts.Close()
+
+	tss := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<html><head><title>Post</title></head><body><article><p>Article text.</p>` +
+			`<div class="t-meta">Posted by someone</div><footer>Share this</footer></article></body></html>`))
+	}))
+	defer tss.Close()
+
+	form := url.Values{"test_urls": {tss.URL + "/a"}, "content": {"article"}, "excludes": {".t-meta\r\nfooter\r\n"}}
+	resp, err := postFormUrlencoded(t, ts.URL+"/api/preview", form.Encode())
+	require.NoError(t, err)
+	b, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(b))
+
+	assert.Contains(t, string(b), "Article text.")
+	assert.NotContains(t, string(b), "Posted by someone")
+	assert.NotContains(t, string(b), "Share this")
+}
+
 func TestServer_PreviewSummaryIsEscaped(t *testing.T) {
 	ts, srv := startupT(t)
 	defer ts.Close()

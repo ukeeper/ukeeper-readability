@@ -357,8 +357,9 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 	var tempRule *datastore.Rule
 	if content != "" {
 		tempRule = &datastore.Rule{
-			Enabled: true,
-			Content: content,
+			Enabled:  true,
+			Content:  content,
+			Excludes: splitTrimLines(r.FormValue("excludes")),
 		}
 	}
 

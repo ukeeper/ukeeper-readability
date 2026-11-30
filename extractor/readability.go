@@ -15,6 +15,7 @@ import (
 	log "github.com/go-pkgz/lgr"
 	"github.com/mauidude/go-readability"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"golang.org/x/net/html"
 
 	"github.com/ukeeper/ukeeper-readability/datastore"
 )
@@ -190,13 +191,13 @@ func (f *UReadability) parse(ctx context.Context, reqURL, body string, rb *Respo
 	return rb, nil
 }
 
-// hasArticle reports whether html extracted by a rule holds something to read or look at: text, or a picture,
+// hasArticle reports whether the html extracted by a rule holds something to read or look at: text, or a picture,
 // video or embed. a match that is only whitespace or comments holds neither
-func hasArticle(html string) bool {
-	if strings.TrimSpace(htmlText(html)) != "" {
+func hasArticle(rich string) bool {
+	if strings.TrimSpace(htmlText(rich)) != "" {
 		return true
 	}
-	doc, err := goquery.NewDocumentFromReader(strings.NewReader(html))
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(rich))
 	if err != nil {
 		return false
 	}
@@ -232,16 +233,32 @@ func metaImage(doc *goquery.Document, base *url.URL) string {
 }
 
 // extractWithSelector returns the inner HTML of every element matching the selector, one per line, so the text
-// of one match never runs into the next
-func extractWithSelector(body, selector string) (string, error) {
+// of one match never runs into the next, without the elements inside those matches that match any of the excludes
+// selectors. Excludes are looked for only inside the matches, all of them before anything is removed, so their
+// order doesn't matter; a match nested inside an excluded element is skipped. Blank excludes are ignored
+func extractWithSelector(body, selector string, excludes []string) (string, error) {
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(body))
 	if err != nil {
 		return "", err
 	}
+	matches := doc.Find(selector)
+	var excludedNodes []*html.Node
+	for _, ex := range excludes {
+		if ex = strings.TrimSpace(ex); ex != "" {
+			excludedNodes = append(excludedNodes, matches.Find(ex).Nodes...)
+		}
+	}
+	excluded := doc.FindNodes(excludedNodes...)
+	kept := matches.FilterFunction(func(_ int, s *goquery.Selection) bool {
+		n := s.Get(0)
+		return excluded.IndexOfNode(n) < 0 && !excluded.Contains(n)
+	})
+	excluded.Remove()
+
 	var parts []string
-	doc.Find(selector).Each(func(_ int, s *goquery.Selection) {
-		if html, err := s.Html(); err == nil && html != "" {
-			parts = append(parts, html)
+	kept.Each(func(_ int, s *goquery.Selection) {
+		if h, err := s.Html(); err == nil && h != "" {
+			parts = append(parts, h)
 		}
 	})
 	return strings.Join(parts, "\n"), nil
@@ -280,7 +297,7 @@ func (f *UReadability) getContent(_ context.Context, body, reqURL string, rule *
 	// custom rules parser
 	customParser := func(body, reqURL string, rule datastore.Rule) (content, rich string, err error) {
 		log.Printf("[DEBUG] custom extractor for %s", reqURL)
-		res, err := extractWithSelector(body, rule.Content)
+		res, err := extractWithSelector(body, rule.Content, rule.Excludes)
 		if err != nil {
 			return "", "", err
 		}
