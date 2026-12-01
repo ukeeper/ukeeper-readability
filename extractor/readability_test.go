@@ -559,7 +559,7 @@ func TestGetContentWithoutSubstackFootnotes(t *testing.T) {
 			data, err := os.ReadFile(f)
 			require.NoError(t, err)
 			content, rich := lr.getContent(context.Background(), string(data), "http://example.com/p", nil)
-			want, ok := readeckArticle(string(data), "http://example.com/p")
+			want, _, ok := readeckArticle(string(data), "http://example.com/p")
 			require.True(t, ok)
 			assert.Equal(t, want, content)
 			assert.Equal(t, want, rich)
@@ -575,7 +575,7 @@ func TestGetContentShowsHiddenArticle(t *testing.T) {
 		`<div hidden>`, `<div aria-hidden="true">`} {
 		t.Run(wrapper, func(t *testing.T) {
 			page := `<html><body>` + wrapper + `<article><p>` + text + `</p></article></div></body></html>`
-			_, ok := readeckArticle(page, "http://example.com/p")
+			_, _, ok := readeckArticle(page, "http://example.com/p")
 			require.False(t, ok, "readeck alone finds no article")
 			content, rich := lr.getContent(context.Background(), page, "http://example.com/p", nil)
 			assert.Contains(t, content, "Words of the article")
@@ -929,4 +929,366 @@ func TestGetContentKeepsEmbeds(t *testing.T) {
 	assert.Contains(t, rich, "embeds.example.com/chart?id=1", "an embed of a site readeck does not know, in text-less divs")
 	assert.Contains(t, rich, `src="/demos/game.html"`, "an embed hidden from screen readers, with a relative address")
 	assert.Contains(t, rich, "iframe.example.com/OUsXa7yp", "an embed in a section of text-less divs")
+}
+
+func TestGetContentKeepsButtonPictures(t *testing.T) {
+	// readeck deletes buttons, and some sites put a picture in a button that opens it full size
+	text := strings.Repeat("Words of the article, with commas, many of them. ", 10)
+	page := `<html><body><article><p>` + text + `</p><figure><button aria-label="Expand image" class="zoom">` +
+		`<img src="/chart.png" alt="A chart of the results"></button><figcaption>The results</figcaption></figure>` +
+		`<button><img src="/screenshot.png" alt="A screenshot"></button><p aria-hidden="true">` + text +
+		`After the screenshot.</p><p>` + text + `</p><div><button><img src="/icon-amp.svg" alt=""> Amp</button>` +
+		`<button><img src="/icon-codex.svg"> Codex</button></div><p>` + text + `</p>` +
+		`<figure><img src="/gallery-1.png" alt="The first picture"></figure><div><button>` +
+		`<img src="/gallery-1.png" alt="The first picture"><span>Show the first picture</span></button></div><p>` + text + `</p>` +
+		`<figure><button><img src="/diagram.png" alt="A diagram"></button><figcaption>The diagram</figcaption></figure>` +
+		`<dialog id="lightbox"><figure><img src="/diagram.png" alt="A diagram"></figure></dialog><p>` + text +
+		`</p><div class="lightbox" style="display: none"><img src="/photo.png" alt="A photo"></div><figure><button>` +
+		`<img src="/photo.png" alt="A photo"></button><figcaption>The photo</figcaption></figure><p>` + text +
+		`</p></article></body></html>`
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	_, rich := lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Contains(t, rich, `src="http://example.com/chart.png"`, "a picture in a button")
+	assert.Contains(t, rich, `src="http://example.com/screenshot.png"`, "a picture in a button outside a figure")
+	assert.Contains(t, rich, "After the screenshot", "the element after a button is prepared too")
+	assert.NotContains(t, rich, "icon-amp.svg", "a picture with an empty alt is decoration")
+	assert.NotContains(t, rich, "icon-codex.svg", "a picture without alt is decoration")
+	assert.Equal(t, 1, strings.Count(rich, "gallery-1.png"), "a thumbnail of a picture the page shows")
+	assert.NotContains(t, rich, "Show the first picture", "the label of a thumbnail of a picture the page shows")
+	assert.Equal(t, 1, strings.Count(rich, "diagram.png"), "a picture in a lightbox, which readeck keeps, counts as shown")
+	assert.Contains(t, rich, `<img src="http://example.com/photo.png" alt="A photo"/><figcaption>The photo`,
+		"a hidden element shows nothing")
+	assert.NotContains(t, rich, "<button", "readeck's article has no buttons")
+}
+
+func TestGetContentShowsTabPanels(t *testing.T) {
+	// a page shows one tab panel at a time; readeck skips the hidden ones
+	text := strings.Repeat("Words of the article, with commas, many of them. ", 10)
+	panel := func(n int, hiding, caption string) string {
+		return fmt.Sprintf(`<div role="tabpanel" id="panel-%d" %s><figure><img src="/chart-%d.png" alt="Chart %d">%s</figure></div>`,
+			n, hiding, n, n, caption)
+	}
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+
+	page := `<html><body><article><p>` + text + `</p><div class="media">` +
+		panel(0, `aria-hidden="false"`, "<figcaption><div>The model resolves issues.</div></figcaption>") +
+		panel(1, `aria-hidden="true"`, "<figcaption><div>The model reasons over long contexts.</div></figcaption>") +
+		panel(2, `hidden`, "<figcaption><div>The model finds vulnerabilities.</div></figcaption>") +
+		`</div><p>` + text + `</p><div class="quotes"><div role="tabpanel"><p>“The first quote from a customer.”</p></div>` +
+		`<div role="tabpanel" aria-hidden="true"><figure><p>“The second quote from a customer.”</p></figure></div>` +
+		`<div role="tabpanel" aria-hidden="true"><figure><img src="/portrait.jpg" alt="The customer" width="32" height="32">` +
+		`<p>“The third quote from a customer.”</p></figure></div><div role="tabpanel" hidden><figure><blockquote>` +
+		`<p>“The fourth quote from a customer.”</p></blockquote><figcaption><img src="/avatar.jpg" alt="The customer" ` +
+		`class="h-10 w-10">The customer, at a company</figcaption></figure></div></div><p>` +
+		text + `</p></article></body></html>`
+	_, rich := lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	for n := range 3 {
+		assert.Contains(t, rich, fmt.Sprintf(`src="http://example.com/chart-%d.png"`, n), "a panel with a captioned chart")
+	}
+	assert.Contains(t, rich, "The first quote from a customer")
+	assert.NotContains(t, rich, "The second quote from a customer", "a hidden panel without a picture stays hidden")
+	assert.NotContains(t, rich, "The third quote from a customer", "a hidden panel with an icon-sized portrait stays hidden")
+	assert.NotContains(t, rich, "The fourth quote from a customer", "a hidden panel with a portrait in its caption stays hidden")
+
+	// two or more pictures without text make readeck delete what holds them, the shown chart with them, even on a
+	// page where captioned charts come back
+	page = `<html><body><article><p>` + text + `</p><div class="media">` + panel(0, `aria-hidden="false"`, "") +
+		panel(1, `aria-hidden="true"`, "") + panel(2, `aria-hidden="true"`, "") + `</div><p>` + text +
+		`</p><div class="media">` + panel(3, `aria-hidden="false"`, "<figcaption><div>The model resolves issues.</div></figcaption>") +
+		panel(4, `aria-hidden="true"`, "<figcaption><div>The model reasons over long contexts.</div></figcaption>") +
+		panel(5, `aria-hidden="true"`, "<figcaption><div>The model finds vulnerabilities.</div></figcaption>") +
+		`</div><p>` + text + `</p></article></body></html>`
+	_, rich = lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Contains(t, rich, `src="http://example.com/chart-0.png"`, "the shown chart")
+	assert.NotContains(t, rich, "chart-1.png", "a panel with a chart and no text stays hidden")
+	assert.Contains(t, rich, `src="http://example.com/chart-5.png"`, "a panel with a captioned chart")
+
+	// a caption that is not a paragraph leaves readeck with three pictures and no paragraph, and it deletes them all
+	page = `<html><body><article><p>` + text + `</p><div class="media">` +
+		panel(0, `aria-hidden="false"`, "<figcaption>The model resolves issues.</figcaption>") +
+		panel(1, `aria-hidden="true"`, "<figcaption>The model reasons over long contexts.</figcaption>") +
+		panel(2, `aria-hidden="true"`, "<figcaption>The model finds vulnerabilities.</figcaption>") +
+		`</div><p>` + text + `</p></article></body></html>`
+	_, rich = lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Contains(t, rich, `src="http://example.com/chart-0.png"`, "the shown chart, when readeck would delete the panels")
+
+	// the tabs are thumbnails of the charts in the panels, and each chart is in the article once
+	page = `<html><body><article><p>` + text + `</p><div class="media"><div role="tablist">` +
+		`<button role="tab"><img src="/chart-0.png" alt="Chart 0"></button><button role="tab"><img src="/chart-1.png" alt="Chart 1">` +
+		`</button></div>` + panel(0, `aria-hidden="false"`, "<figcaption><div>The model resolves issues.</div></figcaption>") +
+		panel(1, `aria-hidden="true"`, "<figcaption><div>The model reasons over long contexts.</div></figcaption>") +
+		`</div><p>` + text + `</p></article></body></html>`
+	_, rich = lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Equal(t, 1, strings.Count(rich, "chart-1.png"), "a chart in a panel shown, and its tab")
+
+	// thumbnails that are not tabs, beside the panels
+	_, rich = lr.getContent(context.Background(), strings.ReplaceAll(page, `<button role="tab">`, `<button>`), "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Equal(t, 1, strings.Count(rich, "chart-1.png"), "a chart in a panel shown, and its thumbnail")
+
+	// the charts in the panels are in zoom buttons too; the one kept is the chart beside its caption, not the tab
+	page = strings.ReplaceAll(page, `<figure><img src="/chart-1.png" alt="Chart 1">`,
+		`<figure><button><img src="/chart-1.png" alt="Chart 1"></button>`)
+	_, rich = lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Equal(t, 1, strings.Count(rich, "chart-1.png"), "a chart in a zoom button in a panel, and its tab")
+	assert.Contains(t, rich, `alt="Chart 1"/><figcaption>`, "the chart beside its caption")
+}
+
+func TestGetContentKeepsButtonPicturesEdgeCases(t *testing.T) {
+	text := strings.Repeat("Words of the article, with commas, many of them. ", 10)
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	page := `<html><head><template><img src="/template.png" alt="In a template"></template></head><body><article><p>` +
+		text + `</p><figure><button hidden><img src="/alternate.png" alt="An alternate chart"></button></figure><p>` + text +
+		`</p><figure><button><img data-src="/lazy.png" alt="A lazy picture"></button></figure><p>` + text +
+		`</p><figure><button><img src="/template.png" alt="In a template"></button></figure><p>` + text + `</p></article></body></html>`
+	_, rich := lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.NotContains(t, rich, "alternate.png", "a hidden button stays hidden")
+	assert.Contains(t, rich, "http://example.com/lazy.png", "a picture loaded lazily")
+	assert.Contains(t, rich, "http://example.com/template.png", "a template shows nothing")
+
+	// a gallery shows one slide and hides the rest, with a strip of thumbnails beside them; the thumbnails of the
+	// hidden slides with the shown slide make readeck delete the gallery, so the page is used without them
+	gallery := `<html><body><article><p>` + text + `</p><div class="gallery">` +
+		`<figure><img src="/slide-1.png" alt="Slide 1"></figure><figure hidden><img src="/slide-2.png" alt="Slide 2"></figure>` +
+		`<figure hidden><img src="/slide-3.png" alt="Slide 3"></figure><button><img src="/slide-1.png" alt="Slide 1"></button>` +
+		`<button><img src="/slide-2.png" alt="Slide 2"></button><button><img src="/slide-3.png" alt="Slide 3"></button></div><p>` +
+		text + `</p></article></body></html>`
+	_, rich = lr.getContent(context.Background(), gallery, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Contains(t, rich, "http://example.com/slide-1.png", "the shown slide")
+
+	// pictures readeck keeps do not make up for text it deletes with pictures it does not keep
+	page = `<html><body><article><p>` + text + `</p><figure><button><img src="/chart.png" alt="A chart"></button></figure><p>` +
+		text + `</p><div class="install"><div><button><img src="/amp.png" alt="Amp"></button><button><img src="/codex.png" alt="Codex">` +
+		`</button><button><img src="/pi.png" alt="Pi"></button><button><img src="/kiro.png" alt="Kiro"></button>` +
+		`<button><img src="/droid.png" alt="Droid"></button></div><div>Install it with one command</div></div><p>` + text +
+		`</p></article></body></html>`
+	_, rich = lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Contains(t, rich, "Install it with one command", "text readeck deletes with the pictures")
+
+	// captions it gets back elsewhere do not make up for that text
+	withCaptions := strings.Replace(page, `</p></article>`, `</p><div class="media"><div role="tabpanel"><figure>`+
+		`<img src="/chart-0.png" alt="Chart 0"><figcaption><div>The model resolves issues across many languages.</div>`+
+		`</figcaption></figure></div><div role="tabpanel" hidden><figure><img src="/chart-1.png" alt="Chart 1"><figcaption>`+
+		`<div>The model reasons over long contexts better than any model before it.</div></figcaption></figure></div>`+
+		`</div><p>`+text+`</p></article>`, 1)
+	_, rich = lr.getContent(context.Background(), withCaptions, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Contains(t, rich, "Install it with one command", "text readeck deletes, with captions gained elsewhere")
+
+	// text outside a paragraph
+	inSection := strings.Replace(page, `<div>Install it with one command</div>`, `<section><span>Install it with one command</span></section>`, 1)
+	_, rich = lr.getContent(context.Background(), inSection, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Contains(t, rich, "Install it with one command", "text readeck deletes, outside a paragraph")
+
+	// a longer word elsewhere does not stand for the words deleted
+	longer := strings.Replace(page, `<p>`+text+`</p></article>`, `<p>`+text+`Install it with one commander.</p></article>`, 1)
+	_, rich = lr.getContent(context.Background(), longer, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Contains(t, rich, "<p>Install it with one command</p>", "text readeck deletes, with a longer word elsewhere")
+
+	// the words of a run of inline text are found together, not in two paragraphs
+	split := strings.Replace(page, `<div>Install it with one command</div>`, `<section><span>Do not</span> <code>reboot</code></section>`, 1)
+	split = strings.Replace(split, `<p>`+text+`</p></article>`, `<p>`+text+`Do not disconnect the power. A reboot takes a minute.</p></article>`, 1)
+	_, rich = lr.getContent(context.Background(), split, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Contains(t, rich, "<code>reboot</code>", "a run of inline text readeck deletes, its words found apart")
+
+	// pictures it gets back elsewhere do not make up for the slide readeck deletes with the gallery
+	page = strings.Replace(gallery, "</article>", `<figure><button><img src="/zoom-a.png" alt="Zoom A"></button></figure><p>`+
+		text+`</p><figure><button><img src="/zoom-b.png" alt="Zoom B"></button></figure><p>`+text+`</p></article>`, 1)
+	_, rich = lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Contains(t, rich, "http://example.com/slide-1.png", "the shown slide, with pictures gained elsewhere")
+
+	// pictures that share a placeholder src are told apart by their srcset
+	page = strings.Replace(gallery, `<figure><img src="/slide-1.png" alt="Slide 1"></figure>`,
+		`<figure><img src="/blank.gif" srcset="/slide-1.png 1x" alt="Slide 1"></figure>`, 1)
+	page = strings.Replace(page, "</article>", `<figure><img src="/blank.gif" srcset="/cover.png 1x" alt="Cover"></figure><p>`+
+		text+`</p></article>`, 1)
+	_, rich = lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Contains(t, rich, "http://example.com/slide-1.png", "the shown slide, with a placeholder src")
+
+	// the same, with the address on a source element
+	page = strings.Replace(gallery, `<figure><img src="/slide-1.png" alt="Slide 1"></figure>`,
+		`<figure><picture><source srcset="/slide-1.png"><img src="/blank.gif" alt="Slide 1"></picture></figure>`, 1)
+	page = strings.Replace(page, "</article>", `<figure><img src="/blank.gif" srcset="/cover.png 1x" alt="Cover"></figure><p>`+
+		text+`</p></article>`, 1)
+	_, rich = lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Contains(t, rich, "http://example.com/slide-1.png", "the shown slide, with its address on a source element")
+}
+
+func TestGetContentLeavesButtonIcons(t *testing.T) {
+	text := strings.Repeat("Words of the article, with commas, many of them. ", 10)
+	page := `<html><body><article><p>` + text + `</p><div class="code"><pre><code>go test ./...</code></pre>` +
+		`<button class="copy"><img src="/assets/copy.svg?v=2" alt="Copy code"></button></div><p>` + text +
+		`</p><figure><button><img src="/expand.png" alt="Expand" width="24" height="24"></button></figure><p>` + text +
+		`</p><p>By the author <a href="https://www.linkedin.com/in/author"><button class="social">` +
+		`<img src="/linkedin.png" alt="LinkedIn"></button></a></p><p>` + text + `</p>` +
+		`<figure><button class="zoom"><img src="/chart.png" alt="A chart"><img src="/zoom-icon.png" alt="">` +
+		`<svg viewBox="0 0 16 16"><path d="M0 0h16v16H0z"></path></svg><span class="icon"><svg viewBox="0 0 8 8">` +
+		`<path d="M0 0h8v8H0z"></path></svg></span></button>` +
+		`<figcaption>The chart</figcaption></figure><p>` + text + `</p>` +
+		`<figure><button class="zoom"><img src="/photo.png" alt="A photo"></button><figcaption>The photo</figcaption></figure><p>` +
+		text + `</p><div class="thumbs"><button><img src="/photo.png" alt="A photo"></button>` +
+		`<button><img src="/photo-2.png" alt="Another photo"></button></div><p>` + text + `</p></article></body></html>`
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	_, rich := lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.NotContains(t, rich, "copy.svg", "an svg icon")
+	assert.NotContains(t, rich, "expand.png", "a picture declared under 64 pixels")
+	assert.NotContains(t, rich, "linkedin.png", "a button inside a link")
+	assert.Contains(t, rich, "http://example.com/chart.png")
+	assert.NotContains(t, rich, "zoom-icon.png", "an icon beside the picture in its button")
+	assert.NotContains(t, rich, "<svg", "an svg icon beside the picture in its button")
+	assert.Equal(t, 1, strings.Count(rich, "http://example.com/photo.png"), "a thumbnail of a picture got back from a button")
+
+	// a comparison button holds a picture the page shows and one it does not
+	page = `<html><body><article><p>` + text + `</p><figure><img src="/before.jpg" alt="Before"></figure><p>` + text +
+		`</p><figure><button><img src="/before.jpg" alt="Before"><img src="/after.jpg" alt="After"></button></figure><p>` +
+		text + `</p></article></body></html>`
+	_, rich = lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Contains(t, rich, "http://example.com/after.jpg")
+	assert.Equal(t, 1, strings.Count(rich, "http://example.com/before.jpg"), "a picture the page shows, beside a new one in a button")
+}
+
+func TestGetContentKeepsFigureWithLinkedCaption(t *testing.T) {
+	// the caption is a credit link in bold italics; readeck counts it as link text and deletes the figure with its picture
+	text := strings.Repeat("Words of the article, with commas, many of them. ", 10)
+	page := `<html><body><article><p>` + text + `</p><div class="captioned-image-container"><figure>` +
+		`<a class="image-link" href="https://cdn.example.com/chart.png"><div class="image2-inset"><picture>` +
+		`<img src="https://cdn.example.com/chart.png" alt=""></picture></div></a><figcaption class="image-caption"><em>` +
+		`<span>Source: </span><strong><a href="https://example.org/study">The study of how developers use the tools</a></strong></em>` +
+		`</figcaption></figure></div><p>` + text + `</p></article></body></html>`
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	_, rich := lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Contains(t, rich, `src="https://cdn.example.com/chart.png"`, "the picture of a figure with a linked caption")
+	assert.Contains(t, rich, `<a href="https://example.org/study">The study of how developers use the tools</a>`)
+
+	// lifting a credit can make readeck delete a gallery the plain parse keeps half of; the plain parse wins then
+	page = `<html><body><article><p>` + text + `</p><div><figure><img src="https://cdn.example.com/a.jpg" alt="A"></figure>` +
+		`<div><figure><img src="https://cdn.example.com/b.jpg" alt="B"><figcaption><em><a href="/credit">Photo credit</a></em>` +
+		`</figcaption></figure></div></div><p>` + text + `</p></article></body></html>`
+	_, rich = lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Contains(t, rich, "https://cdn.example.com/a.jpg", "a picture the plain parse keeps")
+
+	// a hidden link in a caption stays hidden
+	page = `<html><body><article><p>` + text + `</p><figure><img src="https://cdn.example.com/photo.png" alt="A photo">` +
+		`<figcaption>The photo <span style="display:none"><a href="/buy">Buy a print</a></span></figcaption></figure><p>` +
+		text + `</p></article></body></html>`
+	_, rich = lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Contains(t, rich, "https://cdn.example.com/photo.png")
+	assert.NotContains(t, rich, "Buy a print", "a hidden link in a caption")
+
+	// a share control in a caption is left to readeck, which removes it
+	page = strings.Replace(page, `<span style="display:none"><a href="/buy">Buy a print</a></span>`,
+		`<span class="share"><a href="/share">Share this photo</a></span>`, 1)
+	_, rich = lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.NotContains(t, rich, "Share this photo", "a share control in a caption")
+}
+
+func TestGetContentClosedDialogs(t *testing.T) {
+	// readeck keeps a dialog the page has not opened, such as a lightbox; its pictures count as shown, so the button
+	// that opens it goes with readeck and each picture is in the article once
+	text := strings.Repeat("Words of the article, with commas, many of them. ", 10)
+	page := `<html><body><article><p>` + text + `</p><figure><button><img src="/lightbox.png" alt="A photo"></button>` +
+		`</figure><dialog class="lightbox"><figure><img src="/lightbox.png" alt="A photo"><img src="/second.png" ` +
+		`alt="Another photo"></figure></dialog><p>` + text + `</p></article></body></html>`
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	_, rich := lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Equal(t, 1, strings.Count(rich, "http://example.com/lightbox.png"), "a picture of the lightbox, once")
+	assert.Contains(t, rich, "http://example.com/second.png")
+}
+func TestGetContentLeavesResizedThumbnails(t *testing.T) {
+	text := strings.Repeat("Words of the article, with commas, many of them. ", 10)
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	for name, srcs := range map[string][2]string{
+		"size suffix":  {"/photo-1-1200x800.jpg", "/photo-1-150x150.jpg"},
+		"thumb suffix": {"/photo-1.jpg", "/photo-1_thumb.jpg"},
+		"size query":   {"/photo-1.jpg?w=1200&q=80", "/photo-1.jpg?w=150&q=80"},
+		"image proxy":  {"/_next/image?url=%2Fphoto-1.jpg&w=1920", "/_next/image?url=%2Fphoto-1.jpg&w=256"},
+		"cdn proxy": {"/cdn-cgi/image/width=1920,quality=75/https://img.example.com/photo-1.jpg",
+			"/cdn-cgi/image/width=256,quality=75/https://img.example.com/photo-1.jpg"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			page := `<html><body><article><p>` + text + `</p><figure><img src="` + srcs[0] + `" alt="The photo">` +
+				`</figure><p>` + text + `</p><ul class="thumbs"><li><button><img src="` + srcs[1] + `" alt="The photo">` +
+				`</button></li><li><button><img src="/other.jpg" alt="Another photo"></button></li></ul><p>` + text +
+				`</p></article></body></html>`
+			_, rich := lr.getContent(context.Background(), page, "http://example.com/p", nil)
+			assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+			assert.NotContains(t, rich, strings.ReplaceAll(srcs[1], "&", "&amp;"), "a thumbnail of the photo the page shows")
+		})
+	}
+
+	// two photos behind one image proxy are two photos
+	page := `<html><body><article><p>` + text + `</p><figure><img src="/_next/image?url=%2Fphoto-1.jpg&w=1920" alt="One">` +
+		`</figure><p>` + text + `</p><figure><button><img src="/_next/image?url=%2Fphoto-2.jpg&w=1920" alt="Two"></button>` +
+		`</figure><p>` + text + `</p></article></body></html>`
+	_, rich := lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Contains(t, rich, "photo-2.jpg", "a photo behind the proxy that shows another")
+
+	page = strings.ReplaceAll(page, "/_next/image?url=%2F", "/cdn-cgi/image/width=1920,quality=75/https://img.example.com/")
+	page = strings.ReplaceAll(page, ".jpg&w=1920", ".jpg")
+	_, rich = lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Contains(t, rich, "img.example.com/photo-2.jpg", "a photo behind the cdn proxy that shows another")
+
+	// two photos told apart by their query are two photos
+	page = `<html><body><article><p>` + text + `</p><figure><img src="/image.php?id=7&image=first" alt="One"></figure><p>` +
+		text + `</p><figure><button><img src="/image.php?id=7&image=second&w=1200" alt="Two"></button></figure><p>` + text +
+		`</p></article></body></html>`
+	_, rich = lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	assert.True(t, strings.HasPrefix(rich, readeckWrapper), "readeck's article")
+	assert.Contains(t, rich, "image=second", "a photo whose query names another picture")
+}
+
+func TestKeepsPictures(t *testing.T) {
+	assert.True(t, keepsPictures(`<img src="a.jpg"><img src="b.jpg">`, `<img src="a.jpg">`))
+	assert.False(t, keepsPictures(`<img src="a.jpg?w=300">`, `<img src="a.jpg?w=1200">`), "another size of the picture is another file")
+	assert.False(t, keepsPictures(`<img src="image.php?image=b">`, `<img src="image.php?image=a">`))
+}
+
+func TestGetContentShowsHiddenArticleBehindPictures(t *testing.T) {
+	// the article is hidden until a script runs, and the page shows a teaser and a picture in a button; what the
+	// button holds does not make the teaser long enough to pass for the article
+	teaser := strings.Repeat("A short teaser of the post. ", 8)
+	text := strings.Repeat("Words of the hidden article, with commas, many of them. ", 20)
+	page := `<html><body><div class="teaser"><p>` + teaser + `</p><figure><button><img src="/lead.png" alt="The lead picture">` +
+		`<span>The lead picture of the post, taken on the day</span></button></figure></div><div hidden><article><p>` + text +
+		`</p></article></div></body></html>`
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	content, _ := lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	assert.Contains(t, content, "Words of the hidden article", "the hidden article")
+}
+
+func TestGetContentMediaPageWithPictureButton(t *testing.T) {
+	// a photo page without text: a label in a picture button must not stand in for an article, or readeck's cleaning
+	// takes the pictures that mediaOnly keeps
+	page := `<html><body><article><div class="photoset"><figure><img src="/a.jpg" alt="A"></figure><figure>` +
+		`<img src="/b.jpg" alt="B"></figure></div><figure><button class="zoom"><img src="/d.jpg" alt="The harbour at dawn">` +
+		`<span class="sr-only">View full size</span></button></figure></article></body></html>`
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	content, rich := lr.getContent(context.Background(), page, "http://example.com/p", nil)
+	assert.Empty(t, content)
+	assert.Contains(t, rich, "/a.jpg")
+	assert.Contains(t, rich, "/b.jpg")
 }
