@@ -260,9 +260,13 @@ func extractWithSelector(body, selector string, excludes []string) (string, erro
 	})
 	excluded.Remove()
 
+	// each match keeps its own tags, so a heading stays a heading and a paragraph block stays a block
 	var parts []string
 	kept.Each(func(_ int, s *goquery.Selection) {
-		if h, err := s.Html(); err == nil && h != "" {
+		if inner, err := s.Html(); err != nil || inner == "" {
+			return
+		}
+		if h, err := goquery.OuterHtml(s); err == nil {
 			parts = append(parts, h)
 		}
 	})
