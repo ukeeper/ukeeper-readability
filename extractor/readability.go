@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -309,6 +311,420 @@ func prepareForReadeck(n *html.Node) {
 	}
 }
 
+// keepPictures adjusts the page so that readeck keeps pictures it would drop, and reports whether it changed
+// anything. it shows a hidden tab panel that holds a figure with a picture and some text, such as a chart with its
+// caption: a page shows one panel at a time, and readeck skips the hidden ones. panels of text alone, mostly
+// carousels of quotes, stay hidden, and so do panels of pictures without text, which readeck deletes with the
+// picture already shown. then it replaces a button that holds a picture with alt text which the page shows
+// nowhere else, such as one opening the picture full size, with what the button holds, since readeck deletes
+// buttons; a button whose pictures are shown elsewhere, such as a thumbnail that picks the picture a gallery shows,
+// or are decoration, goes with readeck. in a figure caption it unwraps the formatting around a link, with
+// liftCaptionLinks. readeck can still delete what holds the pictures, as it does with two or more pictures and no
+// paragraph, so readeckArticle uses the result only when it loses no picture and no text
+func keepPictures(doc *html.Node) bool {
+	changed := liftCaptionLinks(doc)
+	changed = showTabPanels(doc) || changed
+	shown := map[string]bool{}
+	picturesOutsideButtons(doc, shown)
+	return unwrapPictureButtons(doc, shown, false) || changed
+}
+
+// showTabPanels shows each hidden tab panel in n that holds a figure with a picture and some text, and reports
+// whether there was one
+func showTabPanels(n *html.Node) bool {
+	changed := false
+	if n.Type == html.ElementNode && attrValue(n, "role") == "tabpanel" && isHidden(n) && hasFigurePicture(n) && hasText(n) {
+		removeHiding(n)
+		changed = true
+	}
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		changed = showTabPanels(c) || changed
+	}
+	return changed
+}
+
+// unwrapPictureButtons replaces each shown button in n that holds a picture with alt text and a source not in shown
+// with what it holds, without the decoration (svg icons included) and the pictures in shown it holds, and adds its pictures to shown; it
+// reports whether there was
+// one. a tab, which picks a panel that holds the picture, and a button inside a link stay with readeck; inLink reports
+// whether n is inside a link
+func unwrapPictureButtons(n *html.Node, shown map[string]bool, inLink bool) bool {
+	changed := false
+	for c := n.FirstChild; c != nil; {
+		next := c.NextSibling
+		switch {
+		case c.Type == html.ElementNode && c.DataAtom == atom.Button && !inLink && !isHidden(c) &&
+			attrValue(c, "role") != "tab" && hasNewPicture(c, shown):
+			for gc := c.FirstChild; gc != nil; gc = c.FirstChild {
+				c.RemoveChild(gc)
+				if gc.Type == html.ElementNode && (gc.DataAtom == atom.Svg || (gc.DataAtom == atom.Img && !keepNewPicture(gc, shown))) {
+					continue
+				}
+				n.InsertBefore(gc, c)
+				keepNewPictures(gc, shown)
+				unwrapPictureButtons(gc, shown, inLink)
+			}
+			n.RemoveChild(c)
+			changed = true
+		default:
+			changed = unwrapPictureButtons(c, shown, inLink || (c.Type == html.ElementNode && c.DataAtom == atom.A)) || changed
+		}
+		c = next
+	}
+	return changed
+}
+
+// keepNewPictures removes from n each img element that keepNewPicture rejects, and each svg element, an icon beside
+// the picture
+func keepNewPictures(n *html.Node, shown map[string]bool) {
+	for c := n.FirstChild; c != nil; {
+		next := c.NextSibling
+		if c.Type == html.ElementNode && (c.DataAtom == atom.Svg || (c.DataAtom == atom.Img && !keepNewPicture(c, shown))) {
+			n.RemoveChild(c)
+		} else {
+			keepNewPictures(c, shown)
+		}
+		c = next
+	}
+}
+
+// keepNewPicture reports whether img element n, taken out of a button, stays: a content picture, as isContentPicture
+// tells, that is not in shown. a picture that stays is added to shown, so the page holds it once
+func keepNewPicture(n *html.Node, shown map[string]bool) bool {
+	key := pictureKey(pictureSource(n))
+	if !isContentPicture(n) || shown[key] {
+		return false
+	}
+	shown[key] = true
+	return true
+}
+
+// isContentPicture reports whether img element n is a picture of the article and not decoration: it has a source and
+// alt text, and does not look like an icon. an empty alt marks a picture as decoration, such as the icon of a button
+// with a label
+func isContentPicture(n *html.Node) bool {
+	return pictureSource(n) != "" && strings.TrimSpace(attrValue(n, "alt")) != "" && !isIcon(n)
+}
+
+// isIcon reports whether img element n looks like an icon: its source is svg, or it declares a width or height under
+// 64 pixels
+func isIcon(n *html.Node) bool {
+	src := strings.ToLower(pictureSource(n))
+	if path, _, _ := strings.Cut(src, "?"); strings.HasSuffix(path, ".svg") || strings.HasPrefix(src, "data:image/svg") {
+		return true
+	}
+	for _, key := range sizeAttrs {
+		if size, err := strconv.Atoi(strings.TrimSuffix(strings.TrimSpace(attrValue(n, key)), "px")); err == nil && size < 64 {
+			return true
+		}
+	}
+	return false
+}
+
+// sourceAttrs are the attributes in which an img element names its picture, in the order pictureSource reads them
+var sourceAttrs = []string{"src", "data-src", "srcset", "data-srcset"}
+
+// pictureSource returns the source of img element n: its src, data-src, srcset or data-srcset, the first one set
+func pictureSource(n *html.Node) string {
+	for _, key := range sourceAttrs {
+		if v := attrValue(n, key); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// reSizeSuffix matches a size or thumbnail suffix at the end of a picture's file name, as in photo-150x150.jpg
+var reSizeSuffix = regexp.MustCompile(`(?i)[-_](\d+x\d+|thumb|thumbnail)(\.[a-z0-9]+)$`)
+
+// pictureKey returns what tells a picture from another for a source: the first address of a srcset, the address
+// inside a /cdn-cgi/image/<options>/ proxy, without the query parameters that size or encode it and with no size or thumbnail suffix, so a thumbnail and the picture it stands for have one key
+func pictureKey(src string) string {
+	if fields := strings.Fields(src); len(fields) > 0 {
+		src = strings.TrimSuffix(fields[0], ",")
+	}
+	if _, inner, found := strings.Cut(src, "/cdn-cgi/image/"); found {
+		if _, rest, ok := strings.Cut(inner, "/"); ok {
+			src = rest
+		}
+	}
+	src, _, _ = strings.Cut(src, "#")
+	src, query, _ := strings.Cut(src, "?")
+	src = reSizeSuffix.ReplaceAllString(src, "$2")
+	params, err := url.ParseQuery(query)
+	if err != nil {
+		return src
+	}
+	for name := range params {
+		if resizeParams[strings.ToLower(name)] {
+			params.Del(name)
+		}
+	}
+	if len(params) > 0 {
+		src += "?" + params.Encode()
+	}
+	return src
+}
+
+// sizeAttrs are the attributes in which an img element declares its size
+var sizeAttrs = []string{"width", "height"}
+
+// resizeParams are the query parameters with which image services size or encode a picture, which pictureKey drops
+var resizeParams = map[string]bool{"w": true, "h": true, sizeAttrs[0]: true, sizeAttrs[1]: true, "q": true, "quality": true,
+	"fit": true, "crop": true, "auto": true, "fm": true, "format": true, "dpr": true, "resize": true, "size": true,
+	"s": true, "rect": true, "ssl": true}
+
+// picturesOutsideButtons adds to shown the source of every img element in n the page shows: one that is not inside
+// a button, a template or a hidden element; it is keyed with pictureKey. a picture in a dialog that is not open, such
+// as a lightbox, counts as shown: readeck keeps such a dialog
+func picturesOutsideButtons(n *html.Node, shown map[string]bool) {
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type != html.ElementNode || c.DataAtom == atom.Button || c.DataAtom == atom.Template || isHidden(c) {
+			continue
+		}
+		if src := pictureSource(c); c.DataAtom == atom.Img && src != "" {
+			shown[pictureKey(src)] = true
+		}
+		picturesOutsideButtons(c, shown)
+	}
+}
+
+// hasNewPicture reports whether n holds an img element that is a content picture, as isContentPicture tells, with a
+// source that is not in shown
+func hasNewPicture(n *html.Node, shown map[string]bool) bool {
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type != html.ElementNode {
+			continue
+		}
+		if c.DataAtom == atom.Img && isContentPicture(c) && !shown[pictureKey(pictureSource(c))] {
+			return true
+		}
+		if hasNewPicture(c, shown) {
+			return true
+		}
+	}
+	return false
+}
+
+// keepsPictures reports whether the html fragment article holds every picture of the fragment plain
+func keepsPictures(article, plain string) bool {
+	have := pictureSet(article)
+	for src := range pictureSet(plain) {
+		if !have[src] {
+			return false
+		}
+	}
+	return true
+}
+
+// pictureSet returns the media sources in an html fragment, as they are: each src, data-src, srcset, data-srcset and
+// poster of any element, so pictures, sources, video and embeds count, and pictures that share a placeholder src stay
+// apart
+func pictureSet(h string) map[string]bool {
+	srcs := map[string]bool{}
+	doc, err := html.Parse(strings.NewReader(h))
+	if err != nil {
+		return srcs
+	}
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode {
+			for _, key := range append(sourceAttrs, "poster") {
+				if v := attrValue(n, key); v != "" {
+					srcs[n.Data+" "+key+"="+v] = true
+				}
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+	return srcs
+}
+
+// textBlocks are the elements whose text keepsText looks for
+var textBlocks = map[atom.Atom]bool{atom.P: true, atom.Li: true, atom.H1: true, atom.H2: true, atom.H3: true, atom.H4: true,
+	atom.H5: true, atom.H6: true, atom.Pre: true, atom.Blockquote: true, atom.Figcaption: true, atom.Td: true, atom.Th: true,
+	atom.Dt: true, atom.Dd: true}
+
+// inlineElements are the elements keepsText reads as part of a run of text
+var inlineElements = map[atom.Atom]bool{atom.A: true, atom.Abbr: true, atom.B: true, atom.Bdi: true, atom.Bdo: true,
+	atom.Br: true, atom.Cite: true, atom.Code: true, atom.Data: true, atom.Del: true, atom.Dfn: true, atom.Em: true,
+	atom.I: true, atom.Img: true, atom.Ins: true, atom.Kbd: true, atom.Label: true, atom.Mark: true, atom.Picture: true,
+	atom.Q: true, atom.S: true, atom.Samp: true, atom.Small: true, atom.Span: true, atom.Strong: true, atom.Sub: true,
+	atom.Sup: true, atom.Time: true, atom.U: true, atom.Var: true, atom.Wbr: true}
+
+// keepsText reports whether the html fragment article holds the text of every paragraph, list item, heading and
+// other block of the fragment plain, and every run of text and inline elements outside those blocks, as whole words,
+// with runs of whitespace taken as one space
+func keepsText(article, plain string) bool {
+	have := " " + strings.Join(strings.Fields(htmlText(article)), " ") + " "
+	doc, err := html.Parse(strings.NewReader(plain))
+	if err != nil {
+		return false
+	}
+	holds := func(text string) bool {
+		text = strings.Join(strings.Fields(text), " ")
+		return text == "" || strings.Contains(have, " "+text+" ")
+	}
+	var walk func(*html.Node) bool
+	walk = func(n *html.Node) bool {
+		var run strings.Builder
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			switch {
+			case c.Type == html.TextNode, c.Type == html.ElementNode && inlineElements[c.DataAtom] && !hasBlock(c):
+				if err := html.Render(&run, c); err != nil {
+					return false
+				}
+				continue
+			case c.Type == html.ElementNode && textBlocks[c.DataAtom]:
+				var b strings.Builder
+				if html.Render(&b, c) != nil || !holds(htmlText(b.String())) {
+					return false
+				}
+			default:
+				if !walk(c) {
+					return false
+				}
+			}
+			if !holds(htmlText(run.String())) {
+				return false
+			}
+			run.Reset()
+		}
+		return holds(htmlText(run.String()))
+	}
+	return walk(doc)
+}
+
+// hasBlock reports whether n holds an element that is not inline, as inlineElements tells
+func hasBlock(n *html.Node) bool {
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type == html.ElementNode && (!inlineElements[c.DataAtom] || hasBlock(c)) {
+			return true
+		}
+	}
+	return false
+}
+
+// attrValue returns the value of n's attribute key, or "" when n has none
+func attrValue(n *html.Node, key string) string {
+	for _, a := range n.Attr {
+		if a.Key == key {
+			return a.Val
+		}
+	}
+	return ""
+}
+
+// hasPicture reports whether n holds a picture, as isPicture tells
+func hasPicture(n *html.Node) bool {
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if isPicture(c) || hasPicture(c) {
+			return true
+		}
+	}
+	return false
+}
+
+// isPicture reports whether n is an img element with a source that does not look like an icon, as isIcon tells
+func isPicture(n *html.Node) bool {
+	return n.Type == html.ElementNode && n.DataAtom == atom.Img && pictureSource(n) != "" && !isIcon(n)
+}
+
+// hasFigurePicture reports whether n holds a figure element with a picture in it, as hasPicture tells, outside its
+// caption, where a chart sits and the avatar of a quote does not
+func hasFigurePicture(n *html.Node) bool {
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type != html.ElementNode {
+			continue
+		}
+		if c.DataAtom == atom.Figure {
+			for fc := c.FirstChild; fc != nil; fc = fc.NextSibling {
+				if fc.DataAtom != atom.Figcaption && (isPicture(fc) || hasPicture(fc)) {
+					return true
+				}
+			}
+		}
+		if hasFigurePicture(c) {
+			return true
+		}
+	}
+	return false
+}
+
+// isHidden reports whether element n is hidden: it has the hidden attribute, aria-hidden="true" or an inline style
+// with display:none or visibility:hidden
+func isHidden(n *html.Node) bool {
+	for _, a := range n.Attr {
+		if a.Key == hiddenAttr || (a.Key == ariaHidden && a.Val == "true") || hidingStyle(a) {
+			return true
+		}
+	}
+	return false
+}
+
+// captionFormatting are the inline elements liftCaptionLinks unwraps
+var captionFormatting = map[atom.Atom]bool{atom.Em: true, atom.I: true, atom.Strong: true, atom.B: true, atom.Span: true,
+	atom.Small: true, atom.Cite: true}
+
+// liftCaptionLinks replaces each shown inline formatting element in a figure caption in n that holds a link and is
+// not a share control, such as an em around a source credit, with what it holds, and reports whether there was one.
+// readeck does not count the text of a link right in a figure caption as link text, but it does count a link inside
+// formatting, and a figure whose caption is mostly such a link is deleted with its picture. the formatting of that
+// caption is lost
+func liftCaptionLinks(n *html.Node) bool {
+	changed := false
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type == html.ElementNode && c.DataAtom == atom.Figcaption {
+			changed = liftLinks(c) || changed
+		} else {
+			changed = liftCaptionLinks(c) || changed
+		}
+	}
+	return changed
+}
+
+// liftLinks does what liftCaptionLinks describes in one caption
+func liftLinks(caption *html.Node) bool {
+	changed := false
+	for c := caption.FirstChild; c != nil; {
+		next := c.NextSibling
+		if c.Type == html.ElementNode && captionFormatting[c.DataAtom] && !isHidden(c) && !isShareControl(c) && hasLink(c) {
+			if c.FirstChild != nil {
+				next = c.FirstChild
+			}
+			for gc := c.FirstChild; gc != nil; gc = c.FirstChild {
+				c.RemoveChild(gc)
+				caption.InsertBefore(gc, c)
+			}
+			caption.RemoveChild(c)
+			changed = true
+		}
+		c = next
+	}
+	return changed
+}
+
+// reShareControl matches the class or id of a share control, as readeck does to remove short ones
+var reShareControl = regexp.MustCompile(`(?i)(\b|_)(share|sharedaddy)(\b|_)`)
+
+// isShareControl reports whether element n is marked as a share control by its class or id
+func isShareControl(n *html.Node) bool {
+	return reShareControl.MatchString(attrValue(n, "class") + " " + attrValue(n, "id"))
+}
+
+// hasLink reports whether n holds an a element
+func hasLink(n *html.Node) bool {
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type == html.ElementNode && (c.DataAtom == atom.A || hasLink(c)) {
+			return true
+		}
+	}
+	return false
+}
+
 // hasMedia reports whether n holds a video, audio or iframe element
 func hasMedia(n *html.Node) bool {
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
@@ -335,39 +751,75 @@ func hasText(n *html.Node) bool {
 // ariaHidden is the attribute that hides an element from screen readers, and from readeck
 const ariaHidden = "aria-hidden"
 
+// hiddenAttr is the attribute that hides an element
+const hiddenAttr = "hidden"
+
 // hiddenStyle matches an inline style that hides its element
 var hiddenStyle = regexp.MustCompile(`(?i)display\s*:\s*none|visibility\s*:\s*hidden`)
 
-// showHidden removes what hides an element from readeck: the hidden and aria-hidden attributes, and an inline style
-// with display:none or visibility:hidden. readeck drops styles from its article, so the whole style goes
+// hidingStyle reports whether a is an inline style that hides its element
+func hidingStyle(a html.Attribute) bool {
+	return a.Key == "style" && hiddenStyle.MatchString(a.Val)
+}
+
+// showHidden removes what hides n and every element in it from readeck, with removeHiding
 func showHidden(n *html.Node) {
 	if n.Type == html.ElementNode {
-		attrs := n.Attr[:0]
-		for _, a := range n.Attr {
-			if a.Key == "hidden" || a.Key == ariaHidden || (a.Key == "style" && hiddenStyle.MatchString(a.Val)) {
-				continue
-			}
-			attrs = append(attrs, a)
-		}
-		n.Attr = attrs
+		removeHiding(n)
 	}
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
 		showHidden(c)
 	}
 }
 
-// readeckArticle returns the html of the article readeck finds in body, and false when it finds none, as on a
-// page with no text. body is already utf-8, so it is parsed here, which keeps readeck from guessing the charset
-// again; relative links, srcset and poster included, are resolved against pageURL. the page is prepared with
-// prepareForReadeck and then with each of prepare, such as showHidden for a page that keeps its article hidden
-// until a script shows it. the footnotes of a Substack post are taken out of the page, to be added back by
-// appendSubstackFootnotes
-func readeckArticle(body, pageURL string, prepare ...func(*html.Node)) (string, bool) {
+// removeHiding removes what hides element n from readeck: the hidden and aria-hidden attributes, and an inline style
+// with display:none or visibility:hidden. readeck drops styles from its article, so the whole style goes
+func removeHiding(n *html.Node) {
+	attrs := n.Attr[:0]
+	for _, a := range n.Attr {
+		if a.Key == hiddenAttr || a.Key == ariaHidden || hidingStyle(a) {
+			continue
+		}
+		attrs = append(attrs, a)
+	}
+	n.Attr = attrs
+}
+
+// readeckArticle returns the html of the article readeck finds in body, the length of its text without what
+// keepPictures adds, and false when it finds none, as on a page with no text. the page is prepared with
+// prepareForReadeck, then with each of prepare, such as showHidden for a page that keeps its article hidden until a
+// script shows it, and last with keepPictures. when keepPictures changes the page, readeck parses it without that
+// change as well, and that article is kept unless the other has every picture and every piece of text it has. a
+// page on which the plain parse finds nothing keeps that answer, so it goes on to the hidden-element pass and to
+// mediaOnly as before:
+// readeck can delete what holds the pictures it gets back, and the pictures already shown with them
+func readeckArticle(body, pageURL string, prepare ...func(*html.Node)) (article string, plainLen int, ok bool) {
+	prepare = slices.Concat([]func(*html.Node){prepareForReadeck}, prepare)
+	changed := false
+	article, ok = parseWithReadeck(body, pageURL, slices.Concat(prepare, []func(*html.Node){
+		func(doc *html.Node) { changed = keepPictures(doc) }}))
+	if !changed {
+		return article, textLen(article), ok
+	}
+	plain, plainOK := parseWithReadeck(body, pageURL, prepare)
+	if plainOK {
+		plainLen = textLen(plain)
+	}
+	if ok && plainOK && keepsPictures(article, plain) && keepsText(article, plain) {
+		return article, plainLen, true
+	}
+	return plain, plainLen, plainOK
+}
+
+// parseWithReadeck returns the html of the article readeck finds in body, prepared with each of prepare, and false
+// when it finds none. body is already utf-8, so it is parsed here, which keeps readeck from guessing the charset
+// again; relative links, srcset and poster included, are resolved against pageURL. the footnotes of a Substack post
+// are taken out of the page, to be added back by appendSubstackFootnotes
+func parseWithReadeck(body, pageURL string, prepare []func(*html.Node)) (string, bool) {
 	doc, err := html.Parse(strings.NewReader(body))
 	if err != nil {
 		return "", false
 	}
-	prepareForReadeck(doc)
 	for _, p := range prepare {
 		p(doc)
 	}
@@ -469,12 +921,12 @@ func (f *UReadability) getContent(_ context.Context, body, pageURL string, rule 
 	// general parser
 	genParser := func(body, pageURL string) (content, rich string) {
 		page, anchors := hideSubstackFootnoteAnchors(body)
-		article, ok := readeckArticle(page, pageURL)
-		if !ok || textLen(article) < minReadeckText {
+		article, size, ok := readeckArticle(page, pageURL)
+		if !ok || size < minReadeckText {
 			// readeck found nothing, or so little text that the article may be hidden on the page until a script
 			// shows it: the page is parsed again with its hidden elements shown, and the longer text wins
 			log.Printf("[DEBUG] little or no article found in %s by readeck, parsing it with hidden elements shown", pageURL)
-			if shown, sok := readeckArticle(page, pageURL, showHidden); sok && (!ok || textLen(shown) > textLen(article)) {
+			if shown, shownSize, sok := readeckArticle(page, pageURL, showHidden); sok && (!ok || shownSize > size) {
 				article, ok = shown, true
 			}
 		}
