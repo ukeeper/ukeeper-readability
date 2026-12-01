@@ -393,8 +393,9 @@ func readeckArticle(body, pageURL string, prepare ...func(*html.Node)) (string, 
 
 // mediaOnly returns the html of the page's article element, or else its body, without scripts and styles, when it
 // holds a picture, video or embed, and an empty string otherwise; icons drawn as svg do not count. it is for a page
-// on which readeck finds no text, such as a photo post, and leaves it to readeck to judge the text
-func mediaOnly(body string) string {
+// on which readeck finds no text, such as a photo post, and leaves it to readeck to judge the text. srcset and
+// poster addresses are resolved against pageURL, as readeck does for its articles; normalizeLinks resolves the rest
+func mediaOnly(body, pageURL string) string {
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(body))
 	if err != nil {
 		return ""
@@ -407,11 +408,56 @@ func mediaOnly(body string) string {
 	if sel.Find("img, picture, video, audio, iframe, embed, object").Length() == 0 {
 		return ""
 	}
+	if base, perr := url.Parse(pageURL); perr == nil {
+		sel.Find("[srcset]").Each(func(_ int, s *goquery.Selection) {
+			s.SetAttr("srcset", resolveSrcset(base, s.AttrOr("srcset", "")))
+		})
+		sel.Find("[poster]").Each(func(_ int, s *goquery.Selection) {
+			poster := strings.TrimSpace(s.AttrOr("poster", ""))
+			if poster == "" {
+				return
+			}
+			if u, uerr := base.Parse(poster); uerr == nil {
+				s.SetAttr("poster", u.String())
+			}
+		})
+	}
 	h, err := sel.Html()
 	if err != nil {
 		return ""
 	}
 	return "<div>" + h + "</div>"
+}
+
+// resolveSrcset returns srcset with the address of each candidate resolved against base. an address runs to the
+// next whitespace and may hold commas; a comma at its end separates it from the next candidate
+func resolveSrcset(base *url.URL, srcset string) string {
+	var out []string
+	rest := srcset
+	for {
+		rest = strings.TrimLeft(rest, " \t\n\r\f,")
+		if rest == "" {
+			break
+		}
+		end := strings.IndexAny(rest, " \t\n\r\f")
+		if end < 0 {
+			end = len(rest)
+		}
+		addr, descriptor := rest[:end], ""
+		rest = rest[end:]
+		if trimmed := strings.TrimRight(addr, ","); trimmed != addr {
+			addr = trimmed
+		} else if comma := strings.IndexByte(rest, ','); comma >= 0 {
+			descriptor, rest = strings.TrimSpace(rest[:comma]), rest[comma+1:]
+		} else {
+			descriptor, rest = strings.TrimSpace(rest), ""
+		}
+		if u, err := base.Parse(addr); err == nil {
+			addr = u.String()
+		}
+		out = append(out, strings.TrimSpace(addr+" "+descriptor))
+	}
+	return strings.Join(out, ", ")
 }
 
 // getContent retrieves the article from raw body string: content is the html the caller turns into the article
@@ -435,7 +481,7 @@ func (f *UReadability) getContent(_ context.Context, body, pageURL string, rule 
 		if !ok {
 			// readeck finds no article only on a page where it finds no text; pictures or video on it are kept as rich
 			log.Printf("[DEBUG] no article found in %s", pageURL)
-			return "", mediaOnly(body)
+			return "", mediaOnly(body, pageURL)
 		}
 		// the footnotes of a Substack post go to rich only, as the text of the article does not include them
 		article = restoreSubstackFootnoteAnchors(article, anchors)

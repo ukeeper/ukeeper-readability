@@ -602,12 +602,15 @@ func TestParseMediaOnlyPage(t *testing.T) {
 	}))
 	defer ts.Close()
 	f := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
-	page := `<html><head><title>Photo</title><script>track()</script></head><body><article><img src="/photo.jpg">` +
-		`<script>more()</script></article></body></html>`
+	page := `<html><head><title>Photo</title><script>track()</script></head><body><article><img src="/photo.jpg" ` +
+		`srcset="/photo-2x.jpg 2x"><video poster="/poster.jpg" src="/clip.mp4"></video><script>more()</script></article>` +
+		`</body></html>`
 	rb, err := f.parse(context.Background(), ts.URL+"/p", page, &Response{URL: ts.URL + "/p"}, nil)
 	require.NoError(t, err)
 	assert.Empty(t, rb.Content)
 	assert.Contains(t, rb.Rich, ts.URL+"/photo.jpg")
+	assert.Contains(t, rb.Rich, `srcset="`+ts.URL+`/photo-2x.jpg 2x"`, "srcset resolved")
+	assert.Contains(t, rb.Rich, `poster="`+ts.URL+`/poster.jpg"`, "poster resolved")
 	assert.NotContains(t, rb.Rich, "track()")
 	assert.NotContains(t, rb.Rich, "more()")
 
@@ -630,11 +633,36 @@ func TestMediaOnly(t *testing.T) {
 			want: `<div><img src="/a.png"/><footer>(c) 2026</footer></div>`},
 		{name: "svg icons only", body: `<html><body><svg viewBox="0 0 1 1"><path d="M0 0"></path></svg><p>Allow cookies?</p></body></html>`},
 		{name: "nothing", body: `<html><body></body></html>`},
+		{name: "srcset and poster resolved", body: `<html><body><picture><source srcset="/large.webp 2x, small.webp 1x">` +
+			`<img src="/a.png" srcset="/cdn-cgi/image/width=640,quality=75/a.png 640w,/a.png 1200w"></picture>` +
+			`<video poster="poster.jpg" src="/v.mp4"></video></body></html>`,
+			want: `<div><picture><source srcset="https://example.com/large.webp 2x, https://example.com/post/small.webp 1x"/>` +
+				`<img src="/a.png" srcset="https://example.com/cdn-cgi/image/width=640,quality=75/a.png 640w, ` +
+				`https://example.com/a.png 1200w"/></picture><video poster="https://example.com/post/poster.jpg" ` +
+				`src="/v.mp4"></video></div>`},
+		{name: "empty poster stays empty", body: `<html><body><video poster="" src="/v.mp4"></video></body></html>`,
+			want: `<div><video poster="" src="/v.mp4"></video></div>`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, mediaOnly(tt.body))
+			assert.Equal(t, tt.want, mediaOnly(tt.body, "https://example.com/post/"))
 		})
+	}
+}
+
+func TestResolveSrcset(t *testing.T) {
+	base, err := url.Parse("https://example.com/post/")
+	require.NoError(t, err)
+	tests := []struct{ srcset, want string }{
+		{"a.jpg", "https://example.com/post/a.jpg"},
+		{"/a.jpg 1x, /b.jpg 2x", "https://example.com/a.jpg 1x, https://example.com/b.jpg 2x"},
+		{"/a.jpg, /b.jpg", "https://example.com/a.jpg, https://example.com/b.jpg"},
+		{"/w=1,q=2/a.jpg 640w, https://cdn.example.org/b.jpg 1280w",
+			"https://example.com/w=1,q=2/a.jpg 640w, https://cdn.example.org/b.jpg 1280w"},
+		{"", ""},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, resolveSrcset(base, tt.srcset), tt.srcset)
 	}
 }
 
