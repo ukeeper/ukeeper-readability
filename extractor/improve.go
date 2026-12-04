@@ -81,6 +81,10 @@ func (f *UReadability) SuggestRule(ctx context.Context, reqURL string) (*Suggest
 	if err != nil {
 		return nil, err
 	}
+	if _, conv := f.redditPage(&Response{URL: rb.URL}, body, rule); conv == redditArticleRule {
+		// a selector rule for Reddit would replace the converter for every post
+		return nil, fmt.Errorf("%w: Reddit post pages are read by the built-in converter", ErrNoSelector)
+	}
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(body))
 	if err != nil {
 		return nil, err

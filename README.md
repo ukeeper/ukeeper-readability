@@ -45,7 +45,11 @@ Cloudflare Browser Rendering is useful for JavaScript-heavy pages and sites behi
 2. Either flip the `use_cloudflare` checkbox on individual rules (per-domain, recommended) or set `--cf-route-all` (`CF_ROUTE_ALL=true`) to route every request through Cloudflare.
 3. Optionally set `--cf-fallback` (`CF_FALLBACK=true`) to retry a page through Cloudflare when the direct fetch is refused with 403 or 429, as sites that block server addresses do. Sites that run a bot check challenge Cloudflare's browser too, since Cloudflare marks it as a bot; such a page then answers with the status Cloudflare's browser got. When the Cloudflare request itself fails, for example on its daily limit, the original 403 or 429 is returned.
 
-When Cloudflare credentials are not set, the service uses a standard HTTP client for everything (default). On HTTP 429 (rate limit) the service automatically retries with exponential backoff and respects the `Retry-After` header.
+A rule with `use_cloudflare` set may leave its content selector empty: it then only routes its domain through Cloudflare, and the page is read by the general parser.
+
+Reddit pages always go through Cloudflare when it is configured, whatever the rules say, since Reddit refuses requests from server addresses. Links on old.reddit.com and other Reddit hosts are fetched from www.reddit.com (redd.it and v.redd.it short links go through Cloudflare too), and a post page becomes an article with the post (its text, picture, video poster or link) followed by the comments the page shows, replies nested under their comment. A rule with a content selector for a Reddit domain reads the page itself instead.
+
+When Cloudflare credentials are not set, the service uses a standard HTTP client for everything (default). On HTTP 429 (rate limit), or when a page navigates while Cloudflare renders it, the service automatically retries with exponential backoff and respects the `Retry-After` header.
 
 ### API
 

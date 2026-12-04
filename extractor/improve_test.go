@@ -132,6 +132,19 @@ func TestSuggestRule(t *testing.T) {
 		assert.NotContains(t, prompt, "tracking", "script text is not part of the outline")
 	})
 
+	t.Run("Reddit post pages are left to the converter", func(t *testing.T) {
+		client := &mocks.OpenAIClientMock{CreateChatCompletionFunc: answer(jsonSelector("div.copy"))}
+		post := &RetrieverMock{RetrieveFunc: func(_ context.Context, reqURL string) (*RetrieveResult, error) {
+			return &RetrieveResult{Body: []byte(`<html><body><shreddit-post view-context="CommentsPage" post-title="t"></shreddit-post></body></html>`),
+				URL: reqURL, Header: http.Header{"Content-Type": {"text/html"}}}, nil
+		}}
+		r := newSuggester(client, rulesStore())
+		r.Retriever = post
+		_, err := r.SuggestRule(context.Background(), "https://www.reddit.com/r/x/comments/1/t/")
+		require.ErrorIs(t, err, ErrNoSelector)
+		assert.Empty(t, client.CreateChatCompletionCalls(), "no model call for a page the converter reads")
+	})
+
 	t.Run("custom model", func(t *testing.T) {
 		ts := suggestServer(t, storyPage())
 		client := &mocks.OpenAIClientMock{CreateChatCompletionFunc: answer(jsonSelector("div.copy"))}
