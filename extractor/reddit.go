@@ -195,7 +195,7 @@ func redditPostMedia(post *goquery.Selection) string {
 	// a video, or a crosspost of one: the player's poster, and a link to watch it on Reddit
 	if player := post.Find("shreddit-player, shreddit-player-2").First(); player.Length() > 0 {
 		var b strings.Builder
-		if poster := player.AttrOr("poster", ""); poster != "" {
+		if poster := player.AttrOr(attrPoster, ""); poster != "" {
 			_, _ = b.WriteString(redditFigure(poster))
 		}
 		if permalink != "" {

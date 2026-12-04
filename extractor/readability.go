@@ -325,7 +325,7 @@ func metaImage(doc *goquery.Document, base *url.URL) string {
 	} {
 		attr := "content"
 		if strings.HasPrefix(sel, "link") {
-			attr = "href"
+			attr = attrHref
 		}
 		for _, node := range doc.Find(sel).EachIter() {
 			val := strings.TrimSpace(node.AttrOr(attr, ""))
@@ -364,6 +364,7 @@ func extractWithSelector(body, selector string, excludes []string) (string, erro
 		return excluded.IndexOfNode(n) < 0 && !excluded.Contains(n)
 	})
 	excluded.Remove()
+	kept.Each(func(_ int, s *goquery.Selection) { collapseVariants(s) })
 
 	// each match keeps its own tags, so a heading stays a heading and a paragraph block stays a block
 	var parts []string
@@ -399,9 +400,14 @@ const readeckWrapper = `<div id="readability-page-1"`
 // prepareForReadeck adjusts elements readeck would drop although they are part of the article. it removes
 // aria-hidden from paragraphs and iframes, which some sites hide that way until a script shows them, and turns a
 // paragraph or div that holds a video, audio or iframe element and no text into a figure: readeck deletes such
-// paragraphs and divs, and keeps figures
+// paragraphs and divs, and keeps figures. it also takes the class off every heading: readeck deletes an element
+// whose class reads as page furniture, and sites name their section headings that way, as Substack's
+// header-anchor-post or a block-header, so a post lost all its headings
 func prepareForReadeck(n *html.Node) {
 	if n.Type == html.ElementNode {
+		if isHeading(n) {
+			unclassHeading(n)
+		}
 		if n.DataAtom == atom.P || n.DataAtom == atom.Iframe {
 			attrs := n.Attr[:0]
 			for _, a := range n.Attr {
@@ -531,7 +537,7 @@ func isIcon(n *html.Node) bool {
 }
 
 // sourceAttrs are the attributes in which an img element names its picture, in the order pictureSource reads them
-var sourceAttrs = []string{"src", "data-src", "srcset", "data-srcset"}
+var sourceAttrs = []string{"src", attrDataSrc, "srcset", "data-srcset"}
 
 // pictureSource returns the source of img element n: its src, data-src, srcset or data-srcset, the first one set
 func pictureSource(n *html.Node) string {
@@ -638,7 +644,7 @@ func pictureSet(h string) map[string]bool {
 	var walk func(*html.Node)
 	walk = func(n *html.Node) {
 		if n.Type == html.ElementNode {
-			for _, key := range append(sourceAttrs, "poster") {
+			for _, key := range append(sourceAttrs, attrPoster) {
 				if v := attrValue(n, key); v != "" {
 					srcs[n.Data+" "+key+"="+v] = true
 				}
@@ -903,7 +909,7 @@ func removeHiding(n *html.Node) {
 // mediaOnly as before:
 // readeck can delete what holds the pictures it gets back, and the pictures already shown with them
 func readeckArticle(body, pageURL string, prepare ...func(*html.Node)) (article string, plainLen int, ok bool) {
-	prepare = slices.Concat([]func(*html.Node){prepareForReadeck}, prepare)
+	prepare = slices.Concat([]func(*html.Node){dropClosedDialogs, prepareForReadeck}, prepare)
 	changed := false
 	article, ok = parseWithReadeck(body, pageURL, slices.Concat(prepare, []func(*html.Node){
 		func(doc *html.Node) { changed = keepPictures(doc) }}))
@@ -929,6 +935,10 @@ func parseWithReadeck(body, pageURL string, prepare []func(*html.Node)) (string,
 	if err != nil {
 		return "", false
 	}
+	root := goquery.NewDocumentFromNode(doc).Selection
+	keepDigestTitles(root)
+	removeSubscriptionPrompts(root)
+	prints := markVariants(root)
 	for _, p := range prepare {
 		p(doc)
 	}
@@ -944,6 +954,9 @@ func parseWithReadeck(body, pageURL string, prepare []func(*html.Node)) (string,
 	art, err := parser.ParseDocument(doc, base)
 	if err != nil || art.Node == nil {
 		return "", false
+	}
+	if len(prints) > 0 {
+		resolveVariants(goquery.NewDocumentFromNode(art.Node).Selection, prints)
 	}
 	var b strings.Builder
 	if err := art.RenderHTML(&b); err != nil {
@@ -965,6 +978,7 @@ func mediaOnly(body, pageURL string) string {
 	if sel.Length() == 0 {
 		sel = doc.Find("body")
 	}
+	collapseVariants(sel)
 	sel.Find("script,style,noscript,template").Remove()
 	if sel.Find("img, picture, video, audio, iframe, embed, object").Length() == 0 {
 		return ""
@@ -974,12 +988,12 @@ func mediaOnly(body, pageURL string) string {
 			s.SetAttr("srcset", resolveSrcset(base, s.AttrOr("srcset", "")))
 		})
 		sel.Find("[poster]").Each(func(_ int, s *goquery.Selection) {
-			poster := strings.TrimSpace(s.AttrOr("poster", ""))
+			poster := strings.TrimSpace(s.AttrOr(attrPoster, ""))
 			if poster == "" {
 				return
 			}
 			if u, uerr := base.Parse(poster); uerr == nil {
-				s.SetAttr("poster", u.String())
+				s.SetAttr(attrPoster, u.String())
 			}
 		})
 	}
@@ -1111,4 +1125,51 @@ func (f *UReadability) normalizeLinks(data string, baseURL *url.URL) (result str
 	}
 	log.Printf("[DEBUG] normalized %d links", normalizedCount)
 	return result, links
+}
+
+// names of attributes read in more than one place
+const (
+	attrClass   = "class"
+	attrHref    = "href"
+	attrDataSrc = "data-src"
+	attrPoster  = "poster"
+)
+
+// unclassHeading takes the class off heading n and off each element around it that holds nothing else, such as
+// vc.ru's figure.block-wrapper--header: readeck deletes the wrapper for its class as it would the heading
+func unclassHeading(n *html.Node) {
+	noClass := func(a html.Attribute) bool { return a.Key == attrClass }
+	n.Attr = slices.DeleteFunc(n.Attr, noClass)
+	for c, p := n, n.Parent; p != nil && p.Type == html.ElementNode && p.DataAtom != atom.Body && onlyChild(p, c); c, p = p, p.Parent {
+		p.Attr = slices.DeleteFunc(p.Attr, noClass)
+	}
+}
+
+// onlyChild reports whether c is all p holds, apart from whitespace and comments
+func onlyChild(p, c *html.Node) bool {
+	for k := p.FirstChild; k != nil; k = k.NextSibling {
+		if k == c || k.Type == html.CommentNode || k.Type == html.TextNode && strings.TrimSpace(k.Data) == "" {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// isHeading reports whether n is a section heading, h1 to h6
+func isHeading(n *html.Node) bool {
+	switch n.DataAtom {
+	case atom.H1, atom.H2, atom.H3, atom.H4, atom.H5, atom.H6:
+		return true
+	}
+	return false
+}
+
+// dropClosedDialogs removes each dialog element without the open attribute that holds no picture or video: a
+// browser shows none of them until a script opens one, as a help or sign-in box, and readeck would score their
+// text with the article's. a closed dialog with pictures, as a lightbox, stays, since it can hold the only copy
+func dropClosedDialogs(doc *html.Node) {
+	goquery.NewDocumentFromNode(doc).Find("dialog:not([open])").FilterFunction(func(_ int, s *goquery.Selection) bool {
+		return s.Find("img,picture,video,audio,iframe,embed,object").Length() == 0
+	}).Remove()
 }

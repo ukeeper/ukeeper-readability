@@ -198,7 +198,7 @@ func prefixMedia(rich string, base *url.URL, prefix string) string {
 	}
 	changed := false
 	doc.Find("img, source, video, audio").Each(func(_ int, s *goquery.Selection) {
-		for _, attr := range append([]string{"poster"}, sourceAttrs...) {
+		for _, attr := range append([]string{attrPoster}, sourceAttrs...) {
 			v, ok := s.Attr(attr)
 			if !ok {
 				continue

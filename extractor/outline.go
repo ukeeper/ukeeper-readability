@@ -119,7 +119,7 @@ func (o *outlineNode) label() string {
 		switch a.Key {
 		case "id":
 			id = cutName(a.Val)
-		case "class":
+		case attrClass:
 			for c := range strings.FieldsSeq(a.Val) {
 				if len(classes) < outlineMaxClass {
 					classes = append(classes, cutName(c))
