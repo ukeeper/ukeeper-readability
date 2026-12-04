@@ -51,6 +51,10 @@ Reddit pages always go through Cloudflare when it is configured, whatever the ru
 
 When Cloudflare credentials are not set, the service uses a standard HTTP client for everything (default). On HTTP 429 (rate limit), or when a page navigates while Cloudflare renders it, the service automatically retries with exponential backoff and respects the `Retry-After` header.
 
+### Wayback Machine copies (per rule)
+
+Some sites challenge every automated request, Cloudflare's browser included. A rule with the `use_archive` checkbox set ("Брать последнюю копию из Wayback Machine") fetches the newest copy of the page that the Wayback Machine (web.archive.org) archived while the page answered 200, instead of the page itself. The copy is used as archived, without the archive's toolbar, and keeps the page's own URL; its pictures, video posters and media sources are taken from the archive's copies. It can be older than the live page. When the address has no copy but holds tracking parameters (`ref`, `source`, `utm_*` and similar), the copy of the address without them is used; a page with no archived copy gives an error, which the rule preview lists. The preview uses the checkboxes as submitted, so a rule can be tried before it is saved. The setting wins over `use_cloudflare` and `--cf-route-all`. archive.org refuses connections for a while after a burst of requests, so this suits a few pages at a time, not bulk extraction.
+
 ### API
 
     GET /api/content/v1/parser?token=secret&url=http://aa.com/blah - extract content (emulate Readability API parse call)

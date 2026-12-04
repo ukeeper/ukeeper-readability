@@ -43,6 +43,7 @@ type Rule struct {
 	User          string   `json:"user"`
 	Enabled       bool     `json:"enabled"`
 	UseCloudflare bool     `json:"use_cloudflare,omitempty" bson:"use_cloudflare"` // route fetch via Cloudflare Browser Rendering
+	UseArchive    bool     `json:"use_archive,omitempty" bson:"use_archive"`       // fetch the newest Wayback Machine copy instead of the page
 }
 
 // Get rule by url. Checks if found in mongo, matching by domain

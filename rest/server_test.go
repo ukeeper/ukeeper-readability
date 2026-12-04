@@ -552,6 +552,87 @@ func TestServer_RuleHappyFlow(t *testing.T) {
 	assert.Equal(t, ruleID, rule.ID.Hex())
 }
 
+func TestServer_RuleFetchFlags(t *testing.T) {
+	ts, _ := startupT(t)
+	defer ts.Close()
+	domain := randStringBytesRmndr(42) + ".com"
+
+	save := func(form string) datastore.Rule {
+		r, err := postFormUrlencoded(t, ts.URL+"/api/rule", "domain="+domain+"&content=article"+form)
+		require.NoError(t, err)
+		defer r.Body.Close()
+		require.Equal(t, http.StatusOK, r.StatusCode)
+		var rule datastore.Rule
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&rule))
+		return rule
+	}
+
+	rule := save("&use_cloudflare=true&use_archive=true")
+	assert.True(t, rule.UseCloudflare)
+	assert.True(t, rule.UseArchive)
+	b, code := get(t, ts.URL+"/edit/"+rule.ID.Hex())
+	assert.Equal(t, http.StatusOK, code)
+	assert.Contains(t, b, `name="use_archive" value="true" checked`, "the edit form shows the stored checkbox")
+
+	rule = save("")
+	assert.False(t, rule.UseCloudflare, "an unchecked box clears the flag")
+	assert.False(t, rule.UseArchive, "an unchecked box clears the flag")
+	b, _ = get(t, ts.URL+"/edit/"+rule.ID.Hex())
+	assert.NotContains(t, b, `name="use_archive" value="true" checked`)
+}
+
+// retrieverFunc is a Retriever made of a function
+type retrieverFunc func(ctx context.Context, reqURL string) (*extractor.RetrieveResult, error)
+
+func (f retrieverFunc) Retrieve(ctx context.Context, reqURL string) (*extractor.RetrieveResult, error) {
+	return f(ctx, reqURL)
+}
+
+func TestServer_PreviewUsesSubmittedArchiveFlag(t *testing.T) {
+	ts, srv := startupT(t)
+	defer ts.Close()
+	archived := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("<html><head><title>Archived copy</title></head><body><article><p>Archived article text.</p></article></body></html>"))
+	}))
+	defer archived.Close()
+	srv.Readability.Archive = retrieverFunc(func(ctx context.Context, reqURL string) (*extractor.RetrieveResult, error) {
+		switch {
+		case strings.HasSuffix(reqURL, "/missing"):
+			return nil, fmt.Errorf("%w: %w of %s", extractor.ErrArchive, extractor.ErrNoArchivedCopy, reqURL)
+		default:
+			return (&extractor.HTTPRetriever{}).Retrieve(ctx, archived.URL)
+		}
+	})
+	srv.Readability.Retriever = retrieverFunc(func(_ context.Context, reqURL string) (*extractor.RetrieveResult, error) {
+		return nil, &extractor.TargetStatusError{URL: reqURL, Code: http.StatusForbidden, Status: "403 Forbidden"}
+	})
+
+	form := "test_urls=https://example.com/a%0Ahttps://example.com/missing&content=article&use_archive=true"
+	resp, err := postFormUrlencoded(t, ts.URL+"/api/preview", form)
+	require.NoError(t, err)
+	b, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(b))
+	assert.Contains(t, string(b), "Archived article text.", "the ticked checkbox applies before the rule is saved")
+	assert.Contains(t, string(b), "https://example.com/missing: wayback machine: no archived copy of https://example.com/missing",
+		"a page without an archived copy is listed")
+
+	// a stored archive rule with the box unticked in the form: the preview fetches the page as saving would
+	_, err = srv.Readability.Rules.Save(context.Background(), datastore.Rule{Domain: "example.com", UseArchive: true, Enabled: true})
+	require.NoError(t, err)
+	srv.Readability.Retriever = retrieverFunc(func(ctx context.Context, _ string) (*extractor.RetrieveResult, error) {
+		return (&extractor.HTTPRetriever{}).Retrieve(ctx, archived.URL+"/live")
+	})
+	resp, err = postFormUrlencoded(t, ts.URL+"/api/preview", "test_urls=https://example.com/missing&content=")
+	require.NoError(t, err)
+	b, err = io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	assert.NotContains(t, string(b), "no archived copy", "an unticked box is not overridden by the stored rule")
+	assert.Contains(t, string(b), "Archived article text.", "the page is fetched directly")
+}
+
 func TestServer_RuleUnhappyFlow(t *testing.T) {
 	ts, _ := startupT(t)
 	defer ts.Close()
