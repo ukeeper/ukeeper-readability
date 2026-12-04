@@ -1559,3 +1559,74 @@ func randStringBytesRmndr(n int) string {
 	}
 	return string(b)
 }
+
+func TestServer_ExtractHTML(t *testing.T) {
+	ts, _ := startupT(t)
+	defer ts.Close()
+	// the page's site answers every picture with 404 at once, nothing goes out to the internet
+	site := httptest.NewServer(http.NotFoundHandler())
+	defer site.Close()
+	pageURL := site.URL + "/2015/09/25/poiezdka-s-apple-maps/"
+	page, err := os.ReadFile("../extractor/testdata/poiezdka-s-apple-maps.html")
+	require.NoError(t, err)
+	const secret = "paid-subscriber-only-paragraph-7f3a"
+	html := "<!-- " + secret + " -->" + string(page) // at the start, where a logged body would show it
+	reqBody, err := json.Marshal(map[string]string{"url": pageURL, "html": html})
+	require.NoError(t, err)
+
+	t.Run("article from the supplied page, body kept out of the log", func(t *testing.T) {
+		var buf safeBuffer
+		lgr.Setup(lgr.Out(&buf), lgr.Err(&buf))
+		defer lgr.Setup()
+		resp, err := post(t, ts.URL+"/api/extract-html", string(reqBody))
+		require.NoError(t, err)
+		b, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, http.StatusOK, resp.StatusCode, string(b))
+		res := extractor.Response{}
+		require.NoError(t, json.Unmarshal(b, &res))
+		assert.Equal(t, pageURL, res.URL)
+		assert.Equal(t, strings.TrimPrefix(site.URL, "http://"), res.Domain)
+		assert.Contains(t, res.Title, "Apple Maps")
+		assert.Contains(t, res.Content, "Apple Maps")
+		assert.Contains(t, buf.String(), "/api/extract-html", "the request itself is logged")
+		assert.NotContains(t, buf.String(), secret, "the page is not")
+	})
+
+	t.Run("other requests keep their body in the log", func(t *testing.T) {
+		var buf safeBuffer
+		lgr.Setup(lgr.Out(&buf), lgr.Err(&buf))
+		defer lgr.Setup()
+		// the marker is in a field nothing else reads, so only the request logger can write it
+		resp, err := post(t, ts.URL+"/api/extract", `{"url": "http://bad_url/", "note": "logged-body-marker"}`)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		assert.Contains(t, buf.String(), "logged-body-marker")
+	})
+
+	tests := []struct {
+		name string
+		body string
+		code int
+	}{
+		{name: "not json", body: "wrong_body", code: http.StatusBadRequest},
+		{name: "no url", body: `{"html": "<p>text</p>"}`, code: http.StatusBadRequest},
+		{name: "no html", body: `{"url": "https://example.com/"}`, code: http.StatusBadRequest},
+		{name: "blank html", body: `{"url": "https://example.com/", "html": " \n "}`, code: http.StatusBadRequest},
+		{name: "not a page url", body: `{"url": "file:///etc/passwd", "html": "<p>text</p>"}`, code: http.StatusBadRequest},
+		{name: "port without host", body: `{"url": "https://:443/article", "html": "<p>text</p>"}`, code: http.StatusBadRequest},
+		{name: "too large", body: `{"url": "https://example.com/", "html": "` + strings.Repeat("a", 16<<20) + `"}`,
+			code: http.StatusRequestEntityTooLarge},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp, err := post(t, ts.URL+"/api/extract-html", tt.body)
+			require.NoError(t, err)
+			b, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			assert.Equal(t, tt.code, resp.StatusCode, string(b))
+		})
+	}
+}

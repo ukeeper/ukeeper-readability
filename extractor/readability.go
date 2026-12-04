@@ -167,6 +167,9 @@ type Response struct {
 	mediaPrefix string // RetrieveResult.MediaPrefix of the fetched page
 }
 
+// ErrNotPageURL is returned by ExtractHTML for a URL which is not an absolute http or https URL
+var ErrNotPageURL = errors.New("not an http or https page URL")
+
 var (
 	reLinks  = regexp.MustCompile(`(href|src|action|background)="([^"]*)"`)
 	reSpaces = regexp.MustCompile(`\s+`)
@@ -187,6 +190,27 @@ func (f *UReadability) Extract(ctx context.Context, reqURL string) (*Response, e
 // ExtractByRule fetches page and retrieves article using a specific rule
 func (f *UReadability) ExtractByRule(ctx context.Context, reqURL string, rule *datastore.Rule) (*Response, error) {
 	return f.extractWithRules(ctx, reqURL, rule)
+}
+
+// ExtractHTML retrieves the article from the html of reqURL a client already has, such as a page as a browser
+// shows it to a logged-in reader, without fetching the page. The rule for the URL applies as for a fetched page.
+// The html is taken as UTF-8, which is what a browser or a JSON body gives.
+func (f *UReadability) ExtractHTML(ctx context.Context, reqURL, body string) (*Response, error) {
+	u, err := url.Parse(reqURL)
+	if err != nil || !isWebURL(reqURL) || u.Hostname() == "" {
+		return nil, fmt.Errorf("%w: %q", ErrNotPageURL, reqURL)
+	}
+	log.Printf("[INFO] extract supplied html of %s, %d bytes", reqURL, len(body))
+
+	var rule *datastore.Rule
+	if f.Rules != nil {
+		if r, found := f.Rules.Get(ctx, reqURL); found {
+			rule = &r
+		}
+	}
+	rb := &Response{URL: reqURL, ContentType: DefaultContentType, Charset: DefaultEncoding}
+	body, rule = f.redditPage(rb, body, rule) // a Reddit post page from a browser is read as a fetched one is
+	return f.parse(ctx, reqURL, body, rb, rule)
 }
 
 // extractWithRules is the core function that handles extraction with or without a specific rule

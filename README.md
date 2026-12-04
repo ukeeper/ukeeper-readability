@@ -60,6 +60,7 @@ Some sites challenge every automated request, Cloudflare's browser included. A r
     GET /api/content/v1/parser?token=secret&url=http://aa.com/blah - extract content (emulate Readability API parse call)
     GET /api/content/v1/parser?token=secret&url=http://aa.com/blah&summary=true - extract content with AI-generated summary
     POST /api/extract {url: http://aa.com/blah}  - extract content
+    POST /api/extract-html {url: http://aa.com/blah, html: "<html>..."}  - extract content from the page html the client sends
     POST /api/content-parsed-wrong?url=http://aa.com/blah - ask OpenAI for a rule for a page that is parsed wrong (credentials required)
 
 When the target page answers with a 4xx or 5xx status (after redirects), nothing is extracted, summarised or stored, and the extraction endpoints answer `424 Failed Dependency` with the status of the page:
@@ -71,6 +72,8 @@ When the target page answers with a 4xx or 5xx status (after redirects), nothing
 The URL in `error` is the final URL after redirects when it is known, otherwise the requested one (Cloudflare does not always report the final URL). `GET /api/content/v1/parser`, `POST /api/extract` and `POST /api/content-parsed-wrong` use this response; the rule preview in the web UI lists each such test URL as submitted, with the status, instead of its page. Other failures keep their current status codes. With Cloudflare Browser Rendering the status comes from `meta.status` of the Cloudflare response; when Cloudflare does not report it, the page is extracted as before.
 
 A target that answers with an image, a PDF or `application/octet-stream` is not extracted either, and the three extraction endpoints answer `400` with `{"error": "can't extract content"}`. Other content types are extracted as before, since many servers label text pages wrongly. Cloudflare Browser Rendering does not report the target's content type, so this check applies to the default HTTP retriever only.
+
+`POST /api/extract-html` does not fetch the page: it extracts the article from the html in the request, as UTF-8, with the rule for the URL's domain, so a page behind a login can be extracted as the reader's browser shows it. The request is limited to 16 MiB and its body is not written to the request log. Pictures are still downloaded from their URLs to pick the lead image.
 
 Summary generation requires the server token to be set and an OpenAI API key. Summaries are cached in MongoDB for 30 days, keyed by model, prompt and article text; a TTL index removes expired ones. When the key is set, rule previews in the web UI also show a summary.
 
