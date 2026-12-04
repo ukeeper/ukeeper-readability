@@ -366,6 +366,89 @@ func TestPickRetrieverNoRules(t *testing.T) {
 	assert.Empty(t, cfR.RetrieveCalls())
 }
 
+func TestCFFallback(t *testing.T) {
+	page := func(tag string) func(context.Context, string) (*RetrieveResult, error) {
+		return func(_ context.Context, reqURL string) (*RetrieveResult, error) {
+			h := make(http.Header)
+			h.Set("Content-Type", "text/html; charset=utf-8")
+			return &RetrieveResult{Body: []byte("<html><head><title>" + tag + "</title></head><body><p>body-" + tag + "</p></body></html>"),
+				URL: reqURL, Header: h}, nil
+		}
+	}
+	fail := func(err error) func(context.Context, string) (*RetrieveResult, error) {
+		return func(context.Context, string) (*RetrieveResult, error) { return nil, err }
+	}
+	const pageURL = "https://example.com/page"
+
+	tests := []struct {
+		name          string
+		fallback      bool
+		cfConfigured  bool
+		useCloudflare bool
+		httpFn        func(context.Context, string) (*RetrieveResult, error)
+		cfFn          func(context.Context, string) (*RetrieveResult, error)
+		wantTitle     string // title of the extracted page, empty when an error is expected
+		wantCode      int    // TargetStatusError code expected, 0 for another error
+		wantErr       string // substring of the error when wantCode is 0
+		wantHTTPCalls int
+		wantCFCalls   int
+	}{
+		{name: "403 retried through Cloudflare", fallback: true, cfConfigured: true,
+			httpFn: fail(newTargetStatusError(pageURL, 403)), cfFn: page("cf"), wantTitle: "cf", wantHTTPCalls: 1, wantCFCalls: 1},
+		{name: "429 retried through Cloudflare", fallback: true, cfConfigured: true,
+			httpFn: fail(newTargetStatusError(pageURL, 429)), cfFn: page("cf"), wantTitle: "cf", wantHTTPCalls: 1, wantCFCalls: 1},
+		{name: "fallback off keeps the 403", cfConfigured: true,
+			httpFn: fail(newTargetStatusError(pageURL, 403)), cfFn: page("cf"), wantCode: 403, wantHTTPCalls: 1},
+		{name: "fallback without Cloudflare keeps the 403", fallback: true,
+			httpFn: fail(newTargetStatusError(pageURL, 403)), wantCode: 403, wantHTTPCalls: 1},
+		{name: "404 not retried", fallback: true, cfConfigured: true,
+			httpFn: fail(newTargetStatusError(pageURL, 404)), cfFn: page("cf"), wantCode: 404, wantHTTPCalls: 1},
+		{name: "network error not retried", fallback: true, cfConfigured: true,
+			httpFn: fail(fmt.Errorf("connection refused")), cfFn: page("cf"), wantErr: "connection refused", wantHTTPCalls: 1},
+		{name: "page fetched directly is not retried", fallback: true, cfConfigured: true,
+			httpFn: page("http"), cfFn: page("cf"), wantTitle: "http", wantHTTPCalls: 1},
+		{name: "status Cloudflare's browser gets is returned", fallback: true, cfConfigured: true,
+			httpFn: fail(newTargetStatusError(pageURL, 403)), cfFn: fail(newTargetStatusError(pageURL, 503)),
+			wantCode: 503, wantHTTPCalls: 1, wantCFCalls: 1},
+		{name: "Cloudflare's own failure returns the original refusal", fallback: true, cfConfigured: true,
+			httpFn: fail(newTargetStatusError(pageURL, 403)), cfFn: fail(fmt.Errorf("%w: status 429", errCFRateLimited)),
+			wantCode: 403, wantHTTPCalls: 1, wantCFCalls: 1},
+		{name: "rule routed to Cloudflare is not fetched twice", fallback: true, cfConfigured: true, useCloudflare: true,
+			httpFn: page("http"), cfFn: fail(newTargetStatusError(pageURL, 403)), wantCode: 403, wantCFCalls: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			httpR := &RetrieverMock{RetrieveFunc: tt.httpFn}
+			lr := UReadability{TimeOut: time.Second, SnippetSize: 200, Retriever: httpR, CFFallback: tt.fallback,
+				Rules: &mocks.RulesMock{GetFunc: func(context.Context, string) (datastore.Rule, bool) {
+					return datastore.Rule{Domain: "example.com", UseCloudflare: tt.useCloudflare}, tt.useCloudflare
+				}}}
+			cfR := &RetrieverMock{RetrieveFunc: tt.cfFn}
+			if tt.cfConfigured {
+				lr.CFRetriever = cfR
+			}
+
+			res, err := lr.Extract(context.Background(), pageURL)
+			assert.Len(t, httpR.RetrieveCalls(), tt.wantHTTPCalls, "direct fetches")
+			assert.Len(t, cfR.RetrieveCalls(), tt.wantCFCalls, "Cloudflare fetches")
+			if tt.wantTitle != "" {
+				require.NoError(t, err)
+				assert.Equal(t, tt.wantTitle, res.Title)
+				return
+			}
+			require.Error(t, err)
+			if tt.wantCode == 0 {
+				assert.Contains(t, err.Error(), tt.wantErr)
+				return
+			}
+			var statusErr *TargetStatusError
+			require.ErrorAs(t, err, &statusErr)
+			assert.Equal(t, tt.wantCode, statusErr.Code)
+		})
+	}
+}
+
 func TestGetContentCustom(t *testing.T) {
 	rule := &datastore.Rule{Content: ".content p"}
 	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}

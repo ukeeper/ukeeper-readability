@@ -20,6 +20,7 @@ The `revision` variable in `main.go` is injected at build time: `-ldflags "-X ma
 Optional Cloudflare Browser Rendering flags (when both are set, uses `CloudflareRetriever` instead of default HTTP):
 - `--cf-account-id` / `CF_ACCOUNT_ID` — Cloudflare account ID
 - `--cf-api-token` / `CF_API_TOKEN` — Cloudflare API token with Browser Rendering Edit permission
+- `--cf-fallback` / `CF_FALLBACK` — retry through Cloudflare when the default retriever gets 403 or 429 (`useCFFallback`, `retrieveFallback` in `extractor/readability.go`)
 
 `main_test.go` is gated behind `ENABLE_MONGO_TESTS=true` and needs MongoDB on localhost:27017. All other packages test independently — `datastore/` spins up MongoDB via testcontainers automatically.
 

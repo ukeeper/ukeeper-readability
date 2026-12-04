@@ -23,6 +23,7 @@
 | cf-account-id| CF_ACCOUNT_ID   | none           | Cloudflare account ID for Browser Rendering API       |
 | cf-api-token | CF_API_TOKEN    | none           | Cloudflare API token with Browser Rendering Edit perm |
 | cf-route-all | CF_ROUTE_ALL    | `false`        | route every request through Cloudflare Browser Rendering |
+| cf-fallback  | CF_FALLBACK     | `false`        | retry through Cloudflare Browser Rendering when the direct fetch gets 403 or 429 |
 | dbg          | DEBUG           | `false`        | debug mode                                            |
 
 #### OpenAI (optional)
@@ -41,7 +42,8 @@ Setting `--openai.api-key` enables article summaries and selector suggestions fo
 Cloudflare Browser Rendering is useful for JavaScript-heavy pages and sites behind a "please enable JS" wall, but it's slower than direct HTTP and the free tier throttles at 1 request per 10 seconds. To keep the service cost-effective, Cloudflare routing is **opt-in**.
 
 1. Set `--cf-account-id` and `--cf-api-token` to enable Cloudflare routing.
-2. Either flip the `use_cloudflare` checkbox on individual rules (per-domain, recommended) or set `--cf-route-all=true` to route every request through Cloudflare.
+2. Either flip the `use_cloudflare` checkbox on individual rules (per-domain, recommended) or set `--cf-route-all` (`CF_ROUTE_ALL=true`) to route every request through Cloudflare.
+3. Optionally set `--cf-fallback` (`CF_FALLBACK=true`) to retry a page through Cloudflare when the direct fetch is refused with 403 or 429, as sites that block server addresses do. Sites that run a bot check challenge Cloudflare's browser too, since Cloudflare marks it as a bot; such a page then answers with the status Cloudflare's browser got. When the Cloudflare request itself fails, for example on its daily limit, the original 403 or 429 is returned.
 
 When Cloudflare credentials are not set, the service uses a standard HTTP client for everything (default). On HTTP 429 (rate limit) the service automatically retries with exponential backoff and respects the `Retry-After` header.
 

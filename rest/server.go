@@ -26,7 +26,7 @@ import (
 	"github.com/ukeeper/ukeeper-readability/extractor"
 )
 
-const writeTimeout = 150 * time.Second
+const writeTimeout = 180 * time.Second
 
 // shutdownTimeout is how long Run waits for in-flight requests after its context is canceled; a var so tests can shorten it
 var shutdownTimeout = 10 * time.Second
@@ -34,6 +34,10 @@ var shutdownTimeout = 10 * time.Second
 // openAIBudget caps extraction plus OpenAI calls per request, so the response is written
 // before writeTimeout drops the connection; a var so tests can shorten it
 var openAIBudget = writeTimeout - 10*time.Second
+
+// previewDeadline caps the extraction of a rule preview's test URLs, so the preview is written before
+// writeTimeout drops the connection; a var so tests can shorten it
+var previewDeadline = writeTimeout - 5*time.Second
 
 // Server is a basic rest server providing access to store and invoking parser
 type Server struct {
@@ -115,9 +119,10 @@ func (s *Server) Run(ctx context.Context, address string, port int, frontendDir 
 		ReadHeaderTimeout: 5 * time.Second,
 		// WriteTimeout is server-wide rather than per-route because the extraction endpoints
 		// are the only potentially long-running handlers (other handlers — static files, rule
-		// CRUD, /ping — finish in milliseconds and are unaffected by this ceiling). 150s covers
-		// the worst-case Cloudflare path: 1 initial request + 2 retries with 11s/22s exponential
-		// backoff + up to 30s per CF request. OpenAI calls get only what remains of
+		// CRUD, /ping — finish in milliseconds and are unaffected by this ceiling). 180s covers
+		// the worst-case Cloudflare path: a direct fetch of up to 30s refused with 403 or 429
+		// (--cf-fallback), then 1 CF request + 2 retries with 11s/22s exponential backoff + up
+		// to 30s per CF request. OpenAI calls get only what remains of
 		// openAIBudget after extraction. If extraction ever moves off the server-wide
 		// timeout, wrap only those routes with http.TimeoutHandler instead.
 		WriteTimeout: writeTimeout,
@@ -363,11 +368,20 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// test URLs are extracted until previewDeadline, so slow ones (a Cloudflare fallback with its retries for
+	// each of them) cut the preview short instead of losing the whole response to writeTimeout
+	extractCtx, cancelExtract := context.WithDeadline(r.Context(), start.Add(previewDeadline))
+	defer cancelExtract()
+
 	responses := make([]extractor.Response, 0, len(testURLs))
-	var failed []string // messages for test URLs whose page answered 4xx or 5xx
+	var failed []string // messages for test URLs whose page answered 4xx or 5xx, or that the deadline left unchecked
 	for _, url := range testURLs {
+		if extractCtx.Err() != nil {
+			failed = append(failed, fmt.Sprintf("%s: not checked, preview time limit reached", url))
+			continue
+		}
 		log.Printf("[DEBUG] custom rule provided for %s: %v", url, tempRule)
-		result, e := s.Readability.ExtractByRule(r.Context(), url, tempRule)
+		result, e := s.Readability.ExtractByRule(extractCtx, url, tempRule)
 		if statusErr, ok := errors.AsType[*extractor.TargetStatusError](e); ok {
 			// shown in the preview, so a dead test URL is visible instead of silently missing
 			log.Printf("[WARN] failed to extract content for %s: %v", url, e)
@@ -376,6 +390,9 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 		}
 		if e != nil {
 			log.Printf("[WARN] failed to extract content for %s: %v", url, e)
+			if extractCtx.Err() != nil {
+				failed = append(failed, fmt.Sprintf("%s: not checked, preview time limit reached", url))
+			}
 			continue
 		}
 		responses = append(responses, *result)
