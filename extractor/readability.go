@@ -159,6 +159,7 @@ type Response struct {
 	Title       string   `json:"title"`
 	Excerpt     string   `json:"excerpt"`
 	Image       string   `json:"lead_image_url"`
+	PageImage   string   `json:"page_image,omitempty"` // the picture the page declares for itself, as og:image
 	AllImages   []string `json:"images"`
 	AllLinks    []string `json:"links"`
 	ContentType string   `json:"type"`
@@ -285,13 +286,15 @@ func (f *UReadability) parse(ctx context.Context, reqURL, body string, rb *Respo
 		rb.Image = im
 		rb.AllImages = allImages
 	}
+	rb.PageImage = metaImage(dbody, finalURL)
 	if rb.Image == "" {
-		rb.Image = metaImage(dbody, finalURL)
+		rb.Image = rb.PageImage
 	}
 	if rb.mediaPrefix != "" {
 		// after extractPics, which probes the pictures, so the probes do not all go to the archive at once
 		rb.Rich = prefixMedia(rb.Rich, finalURL, rb.mediaPrefix)
 		rb.Image = prefixMediaURL(rb.Image, rb.mediaPrefix)
+		rb.PageImage = prefixMediaURL(rb.PageImage, rb.mediaPrefix)
 		for i := range rb.AllImages {
 			rb.AllImages[i] = prefixMediaURL(rb.AllImages[i], rb.mediaPrefix)
 		}

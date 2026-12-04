@@ -941,6 +941,14 @@ func TestParseLeadImage(t *testing.T) {
 		rb, err := f.parse(context.Background(), ts.URL+"/post", page(`<img src="`+ts.URL+`/body.png">`), &Response{URL: ts.URL + "/post"}, nil)
 		require.NoError(t, err)
 		assert.Equal(t, ts.URL+"/body.png", rb.Image)
+		assert.Equal(t, ts.URL+"/og.png", rb.PageImage, "the page's own picture is given apart")
+	})
+	t.Run("no page image without og:image", func(t *testing.T) {
+		rb, err := f.parse(context.Background(), ts.URL+"/post", strings.Replace(page(`<img src="`+ts.URL+`/body.png">`),
+			`<meta property="og:image" content="/og.png">`, "", 1), &Response{URL: ts.URL + "/post"}, nil)
+		require.NoError(t, err)
+		assert.Equal(t, ts.URL+"/body.png", rb.Image)
+		assert.Empty(t, rb.PageImage, "the article's picture is not the page's own")
 	})
 }
 

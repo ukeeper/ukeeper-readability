@@ -216,6 +216,7 @@ func TestArchiveRulePrefixesPictures(t *testing.T) {
 	assert.Contains(t, res.Rich, `src="`+prefix+pic.URL+`/fig.png"`, "the picture comes from the archive")
 	assert.Equal(t, prefix+pic.URL+"/fig.png", res.Image)
 	assert.Equal(t, []string{prefix + pic.URL + "/fig.png"}, res.AllImages)
+	assert.Equal(t, prefix+"https://example.com/og.png", res.PageImage, "the page's own picture comes from the archive too")
 	assert.Equal(t, "https://example.com/page", res.URL, "the article keeps the page's own address")
 }
 
