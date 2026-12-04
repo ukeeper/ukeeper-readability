@@ -584,6 +584,43 @@ func TestGetContentSubstackShortPost(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(rich, "The note."))
 }
 
+func TestGetContentKeepsHeadingsNamedAsFurniture(t *testing.T) {
+	para := func(s string) string {
+		return "<p>" + strings.Repeat(s+" is a sentence of the article, long enough for readeck to score it. ", 4) + "</p>"
+	}
+	page := `<html><head><title>Post</title></head><body><header class="site-header"><a href="/">Home</a></header>` +
+		`<article><div class="body markup">` + para("First") +
+		`<h2 class="header-anchor-post"><span>Cloud agents</span><div class="header-anchor-parent">` +
+		`<div class="header-anchor" id="section-cloud"></div><button aria-label="Link">#</button></div></h2>` +
+		para("Second") + `<h3 class="block-header">Harnesses</h3>` + para("Third") +
+		`<figure class="block-wrapper block-wrapper--header"><div class="block-wrapper__content"><h2>Monopoly</h2>` +
+		`</div></figure>` + para("Fourth") + `</div></article></body></html>`
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	_, rich := lr.getContent(context.Background(), page, "https://example.substack.com/p/post", nil)
+	assert.Regexp(t, `<h2[^>]*>\s*<span>Cloud agents</span>`, rich, "a heading with a header class stays")
+	assert.Regexp(t, `<h3[^>]*>Harnesses</h3>`, rich, "a block-header heading stays")
+	assert.Contains(t, rich, "Third is a sentence")
+	assert.Contains(t, rich, "<h2>Monopoly</h2>", "a heading in a wrapper with a header class stays")
+	assert.NotContains(t, rich, ">Home<", "the site header still goes")
+}
+
+func TestGetContentSkipsClosedDialogs(t *testing.T) {
+	para := func(s string) string {
+		return "<p>" + strings.Repeat(s+" is a sentence of the tutorial, long enough for readeck to score it. ", 4) + "</p>"
+	}
+	page := `<html><head><title>Tutorial</title></head><body><header class="site-header"><nav><a href="/">Home</a>` +
+		`<a href="/pricing">Pricing</a></nav></header><dialog><h3>How to write tutorials</h3>` + para("Help") + para("Sync") +
+		`</dialog><main><div class="flex grow min-h-[calc(100vh-var(--site-header-height))] ` +
+		`overflow-hidden"><article class="flex grow"><div class="prose overflow-hidden prose-h2:scroll-mt-[4.5rem]">` +
+		para("First") + para("Second") + para("Third") + `</div></article></div></main></body></html>`
+	lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+	_, rich := lr.getContent(context.Background(), page, "https://labs.example.com/tutorials/one", nil)
+	assert.Contains(t, rich, "First is a sentence", "the article stays when a closed dialog holds more text than the rest of the page")
+	assert.Contains(t, rich, "Third is a sentence")
+	assert.NotContains(t, rich, "Pricing", "the site header still goes")
+	assert.NotContains(t, rich, "Help is a sentence", "the dialog is not the article")
+}
+
 func TestSubstackFootnoteAnchors(t *testing.T) {
 	t.Run("page without references is not touched", func(t *testing.T) {
 		body := `<html><body><a class="footnote-anchor" id="footnote-anchor-1">1</a></body></html>`
