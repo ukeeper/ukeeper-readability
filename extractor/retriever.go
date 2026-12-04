@@ -29,6 +29,10 @@ type RetrieveResult struct {
 	Body   []byte      // raw page content (HTML)
 	URL    string      // final URL after redirects
 	Header http.Header // response headers (for charset detection)
+
+	// MediaPrefix, when set, goes in front of every picture and media address of the extracted article, as the
+	// Wayback Machine serves its copies of a page's pictures under a prefix
+	MediaPrefix string
 }
 
 // TargetStatusError is returned by a Retriever when the target page answers with a 4xx or 5xx status,

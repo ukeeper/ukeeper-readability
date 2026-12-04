@@ -46,6 +46,7 @@ type UReadability struct {
 	CFRetriever Retriever // optional Cloudflare Browser Rendering retriever; when set, enables routing
 	CFRouteAll  bool      // route every request through CFRetriever (requires CFRetriever != nil)
 	CFFallback  bool      // retry through CFRetriever when the default retriever's fetch is refused with 403 or 429
+	Archive     Retriever // fetches the Wayback Machine copy for rules with UseArchive; when nil a cached ArchiveRetriever is used
 
 	OpenAI           OpenAIClient // enables GenerateSummary when set
 	OpenAIModel      string       // defaults to DefaultOpenAIModel
@@ -55,6 +56,8 @@ type UReadability struct {
 
 	defaultRetrieverOnce sync.Once
 	defaultRetriever     Retriever
+	defaultArchiveOnce   sync.Once
+	defaultArchive       Retriever
 
 	imgClientOnce sync.Once
 	imgClient     *http.Client
@@ -71,9 +74,24 @@ func (f *UReadability) retriever() Retriever {
 	return f.defaultRetriever
 }
 
+// archiveRetriever returns the configured Archive retriever, creating a cached ArchiveRetriever if nil
+func (f *UReadability) archiveRetriever() Retriever {
+	if f.Archive != nil {
+		return f.Archive
+	}
+	f.defaultArchiveOnce.Do(func() {
+		f.defaultArchive = &ArchiveRetriever{Timeout: f.TimeOut}
+	})
+	return f.defaultArchive
+}
+
 // pickRetriever decides which retriever should fetch the given URL based on routing config and an
-// optional pre-resolved rule. Falls back to the default retriever unless routesToCF says otherwise.
+// optional pre-resolved rule: the Wayback Machine for a rule that asks for it, whatever else is set, else
+// CFRetriever when routesToCF says so, else the default retriever
 func (f *UReadability) pickRetriever(rule *datastore.Rule, reqURL string) Retriever {
+	if rule != nil && rule.UseArchive {
+		return f.archiveRetriever()
+	}
 	if f.routesToCF(rule, reqURL) {
 		return f.CFRetriever
 	}
@@ -145,6 +163,8 @@ type Response struct {
 	AllLinks    []string `json:"links"`
 	ContentType string   `json:"type"`
 	Charset     string   `json:"charset"`
+
+	mediaPrefix string // RetrieveResult.MediaPrefix of the fetched page
 }
 
 var (
@@ -219,13 +239,13 @@ func (f *UReadability) fetch(ctx context.Context, reqURL string, rule *datastore
 		reqURL = redditPageURL(reqURL)
 	}
 	result, err := f.pickRetriever(rule, reqURL).Retrieve(ctx, reqURL)
-	if err != nil && !f.routesToCF(rule, reqURL) && f.useCFFallback(err) {
+	if err != nil && !f.routesToCF(rule, reqURL) && (rule == nil || !rule.UseArchive) && f.useCFFallback(err) {
 		result, err = f.retrieveFallback(ctx, reqURL, err)
 	}
 	if err != nil {
 		return nil, "", err
 	}
-	rb = &Response{URL: result.URL}
+	rb = &Response{URL: result.URL, mediaPrefix: result.MediaPrefix}
 	rb.ContentType, rb.Charset, body = f.toUtf8(result.Body, result.Header)
 	return rb, body, nil
 }
@@ -267,6 +287,14 @@ func (f *UReadability) parse(ctx context.Context, reqURL, body string, rb *Respo
 	}
 	if rb.Image == "" {
 		rb.Image = metaImage(dbody, finalURL)
+	}
+	if rb.mediaPrefix != "" {
+		// after extractPics, which probes the pictures, so the probes do not all go to the archive at once
+		rb.Rich = prefixMedia(rb.Rich, finalURL, rb.mediaPrefix)
+		rb.Image = prefixMediaURL(rb.Image, rb.mediaPrefix)
+		for i := range rb.AllImages {
+			rb.AllImages[i] = prefixMediaURL(rb.AllImages[i], rb.mediaPrefix)
+		}
 	}
 
 	log.Printf("[INFO] completed for %s, url=%s", rb.Title, rb.URL)
@@ -965,6 +993,17 @@ func mediaOnly(body, pageURL string) string {
 // resolveSrcset returns srcset with the address of each candidate resolved against base. an address runs to the
 // next whitespace and may hold commas; a comma at its end separates it from the next candidate
 func resolveSrcset(base *url.URL, srcset string) string {
+	return mapSrcset(srcset, func(addr string) string {
+		if u, err := base.Parse(addr); err == nil {
+			return u.String()
+		}
+		return addr
+	})
+}
+
+// mapSrcset applies fn to every address of a srcset value and keeps the descriptors. an address runs to the next
+// whitespace and may hold commas, as in a resize URL such as /w=1,q=2/a.jpg 640w
+func mapSrcset(srcset string, fn func(addr string) string) string {
 	var out []string
 	rest := srcset
 	for {
@@ -985,10 +1024,7 @@ func resolveSrcset(base *url.URL, srcset string) string {
 		} else {
 			descriptor, rest = strings.TrimSpace(rest), ""
 		}
-		if u, err := base.Parse(addr); err == nil {
-			addr = u.String()
-		}
-		out = append(out, strings.TrimSpace(addr+" "+descriptor))
+		out = append(out, strings.TrimSpace(fn(addr)+" "+descriptor))
 	}
 	return strings.Join(out, ", ")
 }

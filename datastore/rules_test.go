@@ -61,15 +61,19 @@ func TestRulesSave(t *testing.T) {
 
 	t.Run("clearing multi-value fields overwrites stored arrays", func(t *testing.T) {
 		domain := randDomain()
-		_, err := rules.Save(context.Background(), Rule{
+		saved, err := rules.Save(context.Background(), Rule{
 			Domain:        domain,
 			MatchURLs:     []string{"/blog/*"},
 			Excludes:      []string{".sidebar"},
 			TestURLs:      []string{"https://example.com/test"},
 			UseCloudflare: true,
+			UseArchive:    true,
 			Enabled:       true,
 		})
 		require.NoError(t, err)
+		stored, ok := rules.GetByID(context.Background(), saved.ID)
+		require.True(t, ok)
+		assert.True(t, stored.UseArchive, "the archive flag is stored")
 
 		// re-save the same domain with the multi-value fields and checkbox cleared; none must persist
 		_, err = rules.Save(context.Background(), Rule{Domain: domain, Content: ".body", Enabled: true})
@@ -81,6 +85,7 @@ func TestRulesSave(t *testing.T) {
 		assert.Empty(t, got.Excludes)
 		assert.Empty(t, got.TestURLs)
 		assert.False(t, got.UseCloudflare, "unchecking the checkbox must clear the stored flag")
+		assert.False(t, got.UseArchive, "unchecking the archive checkbox must clear the stored flag")
 	})
 
 	t.Run("save with canceled context", func(t *testing.T) {

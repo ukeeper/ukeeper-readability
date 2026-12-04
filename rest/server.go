@@ -358,14 +358,14 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 	log.Printf("[INFO] test urls: %v", testURLs)
 	log.Printf("[INFO] custom rule: %v", content)
 
-	// create a temporary rule for extraction
-	var tempRule *datastore.Rule
-	if content != "" {
-		tempRule = &datastore.Rule{
-			Enabled:  true,
-			Content:  content,
-			Excludes: splitTrimLines(r.FormValue("excludes")),
-		}
+	// the rule as the form would save it, its fetch checkboxes included (an unticked one is not sent), so the
+	// preview shows what saving gives and not the stored rule
+	tempRule := &datastore.Rule{
+		Enabled:       true,
+		Content:       content,
+		Excludes:      splitTrimLines(r.FormValue("excludes")),
+		UseCloudflare: r.FormValue("use_cloudflare") == checkboxOn,
+		UseArchive:    r.FormValue("use_archive") == checkboxOn,
 	}
 
 	// test URLs are extracted until previewDeadline, so slow ones (a Cloudflare fallback with its retries for
@@ -374,7 +374,7 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 	defer cancelExtract()
 
 	responses := make([]extractor.Response, 0, len(testURLs))
-	var failed []string // messages for test URLs whose page answered 4xx or 5xx, or that the deadline left unchecked
+	var failed []string // messages for test URLs whose page answered 4xx or 5xx, the archive failed, or the deadline left unchecked
 	for _, url := range testURLs {
 		if extractCtx.Err() != nil {
 			failed = append(failed, fmt.Sprintf("%s: not checked, preview time limit reached", url))
@@ -390,8 +390,12 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 		}
 		if e != nil {
 			log.Printf("[WARN] failed to extract content for %s: %v", url, e)
-			if extractCtx.Err() != nil {
+			switch {
+			case extractCtx.Err() != nil:
 				failed = append(failed, fmt.Sprintf("%s: not checked, preview time limit reached", url))
+			case errors.Is(e, extractor.ErrArchive): // shown, so a page without an archived copy is visible
+				failed = append(failed, fmt.Sprintf("%s: %v", url, e))
+			default: // other failures are only logged, as before
 			}
 			continue
 		}
@@ -449,6 +453,9 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// checkboxOn is the value a checked checkbox of the rule form sends
+const checkboxOn = "true"
+
 // saveRule upsert rule, forcing enabled=true
 func (s *Server) saveRule(w http.ResponseWriter, r *http.Request) {
 	err := r.ParseForm()
@@ -465,7 +472,8 @@ func (s *Server) saveRule(w http.ResponseWriter, r *http.Request) {
 		MatchURLs:     splitTrimLines(r.FormValue("match_url")),
 		Excludes:      splitTrimLines(r.FormValue("excludes")),
 		TestURLs:      splitTrimLines(r.FormValue("test_urls")),
-		UseCloudflare: r.FormValue("use_cloudflare") == "true",
+		UseCloudflare: r.FormValue("use_cloudflare") == checkboxOn,
+		UseArchive:    r.FormValue("use_archive") == checkboxOn,
 	}
 
 	// return error in case domain is not set
