@@ -3,6 +3,7 @@ package extractor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -44,6 +45,7 @@ type UReadability struct {
 	Retriever   Retriever // default retriever; when nil a cached HTTPRetriever is used
 	CFRetriever Retriever // optional Cloudflare Browser Rendering retriever; when set, enables routing
 	CFRouteAll  bool      // route every request through CFRetriever (requires CFRetriever != nil)
+	CFFallback  bool      // retry through CFRetriever when the default retriever's fetch is refused with 403 or 429
 
 	OpenAI           OpenAIClient // enables GenerateSummary when set
 	OpenAIModel      string       // defaults to DefaultOpenAIModel
@@ -70,19 +72,51 @@ func (f *UReadability) retriever() Retriever {
 }
 
 // pickRetriever decides which retriever should fetch the given URL based on routing config and an
-// optional pre-resolved rule. Falls back to the default retriever unless CFRetriever is set AND
-// either CFRouteAll is true or the rule explicitly asks for Cloudflare.
+// optional pre-resolved rule. Falls back to the default retriever unless routesToCF says otherwise.
 func (f *UReadability) pickRetriever(rule *datastore.Rule) Retriever {
-	if f.CFRetriever == nil {
-		return f.retriever()
-	}
-	if f.CFRouteAll {
-		return f.CFRetriever
-	}
-	if rule != nil && rule.UseCloudflare {
+	if f.routesToCF(rule) {
 		return f.CFRetriever
 	}
 	return f.retriever()
+}
+
+// routesToCF reports whether the page goes through CFRetriever from the start: CFRetriever is set AND either
+// CFRouteAll is true or the rule explicitly asks for Cloudflare
+func (f *UReadability) routesToCF(rule *datastore.Rule) bool {
+	if f.CFRetriever == nil {
+		return false
+	}
+	return f.CFRouteAll || (rule != nil && rule.UseCloudflare)
+}
+
+// useCFFallback reports whether a failed direct fetch is retried through CFRetriever: CFFallback is set and the
+// target refused the fetch with 403 or 429, as bot checks do
+func (f *UReadability) useCFFallback(err error) bool {
+	if !f.CFFallback || f.CFRetriever == nil {
+		return false
+	}
+	var statusErr *TargetStatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	return statusErr.Code == http.StatusForbidden || statusErr.Code == http.StatusTooManyRequests
+}
+
+// retrieveFallback fetches the page through CFRetriever after the default retriever was refused with refusal.
+// a status the target gives Cloudflare's browser is returned as it is; any other Cloudflare failure, such as its
+// own rate limit, returns the original refusal, so the caller still learns the target's status
+func (f *UReadability) retrieveFallback(ctx context.Context, reqURL string, refusal error) (*RetrieveResult, error) {
+	log.Printf("[INFO] %v, retrying through Cloudflare Browser Rendering", refusal)
+	result, err := f.CFRetriever.Retrieve(ctx, reqURL)
+	if err == nil {
+		return result, nil
+	}
+	var statusErr *TargetStatusError
+	if errors.As(err, &statusErr) {
+		return nil, err
+	}
+	log.Printf("[WARN] cloudflare fallback for %s failed, error=%v", reqURL, err)
+	return nil, refusal
 }
 
 // Response from api calls
@@ -145,6 +179,9 @@ func (f *UReadability) extractWithRules(ctx context.Context, reqURL string, rule
 // fetch retrieves the page and converts it to utf8, returning a Response with the final URL, content type and charset set
 func (f *UReadability) fetch(ctx context.Context, reqURL string, rule *datastore.Rule) (rb *Response, body string, err error) {
 	result, err := f.pickRetriever(rule).Retrieve(ctx, reqURL)
+	if err != nil && !f.routesToCF(rule) && f.useCFFallback(err) {
+		result, err = f.retrieveFallback(ctx, reqURL, err)
+	}
 	if err != nil {
 		return nil, "", err
 	}

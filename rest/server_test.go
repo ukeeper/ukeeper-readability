@@ -1117,6 +1117,40 @@ func TestServer_SummaryBudget(t *testing.T) {
 	})
 }
 
+func TestServer_PreviewDeadline(t *testing.T) {
+	orig := previewDeadline
+	previewDeadline = 200 * time.Millisecond
+	t.Cleanup(func() { previewDeadline = orig })
+
+	// /a answers at once, the others only after the deadline has passed
+	slowArticle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/a" {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
+		}
+		_, _ = w.Write([]byte("<html><body><article><p>Some article text for the deadline test.</p></article></body></html>"))
+	}))
+	defer slowArticle.Close()
+	ts, _ := startupT(t)
+	defer ts.Close()
+
+	st := time.Now()
+	urls := slowArticle.URL + "/a%0A" + slowArticle.URL + "/b%0A" + slowArticle.URL + "/c"
+	resp, err := postFormUrlencoded(t, ts.URL+"/api/preview", "test_urls="+urls+"&content=")
+	require.NoError(t, err)
+	b, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(b))
+	assert.Less(t, time.Since(st), time.Second, "extraction stops at the deadline")
+	assert.Equal(t, 1, strings.Count(string(b), `class="preview-item"`), "the URL extracted in time still renders")
+	assert.Contains(t, string(b), slowArticle.URL+"/b: not checked, preview time limit reached")
+	assert.Contains(t, string(b), slowArticle.URL+"/c: not checked, preview time limit reached")
+}
+
 func TestServer_ContentParsedWrong(t *testing.T) {
 	article := strings.Repeat("The quick brown fox jumps over the lazy dog. ", 12)
 	thread := strings.Repeat("Well, I think so, but then again, who knows, maybe not, and yet here we are, arguing about it, again. ", 6)

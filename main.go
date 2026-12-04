@@ -31,6 +31,7 @@ var opts struct {
 	CFAccountID string            `long:"cf-account-id" env:"CF_ACCOUNT_ID" description:"Cloudflare account ID for Browser Rendering API"`
 	CFAPIToken  string            `long:"cf-api-token" env:"CF_API_TOKEN" description:"Cloudflare API token with Browser Rendering Edit permission"`
 	CFRouteAll  bool              `long:"cf-route-all" env:"CF_ROUTE_ALL" description:"route every request through Cloudflare Browser Rendering (requires cf-account-id and cf-api-token)"`
+	CFFallback  bool              `long:"cf-fallback" env:"CF_FALLBACK" description:"retry a page through Cloudflare Browser Rendering when the direct fetch is refused with 403 or 429 (requires cf-account-id and cf-api-token)"`
 	Debug       bool              `long:"dbg" env:"DEBUG" description:"debug mode"`
 
 	OpenAI struct {
@@ -70,9 +71,12 @@ func main() {
 			Timeout:    30 * time.Second,
 			MaxRetries: extractor.CFDefaultMaxRetries,
 		}
-		if opts.CFRouteAll {
+		switch {
+		case opts.CFRouteAll:
 			log.Printf("[INFO] Cloudflare Browser Rendering enabled, account=%s, mode=route-all", opts.CFAccountID)
-		} else {
+		case opts.CFFallback:
+			log.Printf("[INFO] Cloudflare Browser Rendering enabled, account=%s, mode=per-rule and fallback on 403/429", opts.CFAccountID)
+		default:
 			log.Printf("[INFO] Cloudflare Browser Rendering enabled, account=%s, mode=per-rule", opts.CFAccountID)
 		}
 	} else {
@@ -81,6 +85,9 @@ func main() {
 		}
 		if opts.CFRouteAll {
 			log.Print("[WARN] --cf-route-all is set but Cloudflare credentials are not configured; routing through default HTTP retriever")
+		}
+		if opts.CFFallback {
+			log.Print("[WARN] --cf-fallback is set but Cloudflare credentials are not configured; no fallback")
 		}
 		log.Print("[INFO] using default HTTP retriever")
 	}
@@ -93,6 +100,7 @@ func main() {
 			Retriever:   httpRetriever,
 			CFRetriever: cfRetriever,
 			CFRouteAll:  opts.CFRouteAll,
+			CFFallback:  opts.CFFallback,
 
 			OpenAIModel:      opts.OpenAI.Model,
 			SummaryPrompt:    opts.OpenAI.SummaryPrompt,
