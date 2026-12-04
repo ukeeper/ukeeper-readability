@@ -1071,7 +1071,7 @@ func (f *UReadability) getContent(_ context.Context, body, pageURL string, rule 
 		}
 		// the footnotes of a Substack post go to rich only, as the text of the article does not include them
 		article = restoreSubstackFootnoteAnchors(article, anchors)
-		return article, appendSubstackFootnotes(body, article)
+		return article, appendReferencedNotes(body, appendSubstackFootnotes(body, article))
 	}
 
 	// custom rules parser
