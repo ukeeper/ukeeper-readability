@@ -327,6 +327,10 @@ func TestCloudflareRetriever_TargetStatus(t *testing.T) {
 		switch req.URL {
 		case "https://example.com/ok":
 			_, _ = fmt.Fprintf(w, `{"success":true,"result":%q,"meta":{"status":200,"finalUrl":"https://example.com/ok"}}`, testHTML)
+		case "https://example.com/short":
+			_, _ = fmt.Fprintf(w, `{"success":true,"result":%q,"meta":{"status":200,"finalUrl":"https://example.com/long/page"}}`, testHTML)
+		case "https://example.com/blank":
+			_, _ = fmt.Fprintf(w, `{"success":true,"result":%q,"meta":{"status":200,"finalUrl":"about:blank"}}`, testHTML)
 		case "https://example.com/no-meta":
 			_, _ = fmt.Fprintf(w, `{"success":true,"result":%q}`, testHTML)
 		case "https://example.com/moved":
@@ -345,12 +349,14 @@ func TestCloudflareRetriever_TargetStatus(t *testing.T) {
 	tests := []struct {
 		name       string
 		url        string
-		wantURL    string // URL in the error, empty when no error is expected
+		wantURL    string // URL in the error, or of the result when no error is expected
 		wantCode   int
 		wantStatus string
 	}{
-		{name: "200 is returned", url: "https://example.com/ok"},
-		{name: "no meta is returned as before", url: "https://example.com/no-meta"},
+		{name: "200 is returned", url: "https://example.com/ok", wantURL: "https://example.com/ok"},
+		{name: "no meta is returned as before", url: "https://example.com/no-meta", wantURL: "https://example.com/no-meta"},
+		{name: "a redirect gives the final url", url: "https://example.com/short", wantURL: "https://example.com/long/page"},
+		{name: "a final url that is not a web address is ignored", url: "https://example.com/blank", wantURL: "https://example.com/blank"},
 		{name: "404 after redirect reports the final url", url: "https://example.com/moved",
 			wantURL: "https://example.com/gone", wantCode: 404, wantStatus: "404 Not Found"},
 		{name: "410 with empty result and no final url", url: "https://example.com/empty",
@@ -371,6 +377,7 @@ func TestCloudflareRetriever_TargetStatus(t *testing.T) {
 			if tt.wantCode == 0 {
 				require.NoError(t, err)
 				assert.Equal(t, testHTML, string(result.Body))
+				assert.Equal(t, tt.wantURL, result.URL)
 				return
 			}
 			assert.Nil(t, result)
@@ -400,6 +407,25 @@ func TestCloudflareRetriever_URLPathConstruction(t *testing.T) {
 	_, err := retriever.Retrieve(context.Background(), "https://example.com")
 	require.Error(t, err)
 	assert.Equal(t, "/accounts/my-account/browser-rendering/content", capturedPath)
+}
+
+func TestCloudflareRetriever_WaitUntil(t *testing.T) {
+	var got []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req cfRequest
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		got = append(got, req.GotoOptions.WaitUntil)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(cfResponse{Success: true, Result: "<html></html>"})
+	}))
+	defer ts.Close()
+
+	retriever := &CloudflareRetriever{AccountID: "a", APIToken: "t", BaseURL: ts.URL, Timeout: 5 * time.Second}
+	for _, u := range []string{"https://example.com/page", "https://www.reddit.com/r/x/comments/1/t/", "https://redd.it/1"} {
+		_, err := retriever.Retrieve(context.Background(), u)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, []string{"networkidle0", "networkidle2", "networkidle2"}, got, "Reddit pages stop waiting at networkidle2")
 }
 
 func TestCloudflareRetriever_SuccessEmptyResult(t *testing.T) {
@@ -488,6 +514,48 @@ func TestCloudflareRetriever_RateLimitExhausted(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "429")
 	assert.Equal(t, int32(3), calls.Load(), "initial attempt + 2 retries")
+}
+
+func TestCloudflareRetriever_NavigatedThenSuccess(t *testing.T) {
+	const navigated = `{"success":false,"errors":[{"code":6000,"message":"The execution context was destroyed, most likely because of a navigation or page reload."}]}`
+	tests := []struct {
+		name      string
+		status    int
+		body      string
+		wantCalls int32
+		wantErr   bool
+	}{
+		{name: "navigation is retried", status: http.StatusUnprocessableEntity, body: navigated, wantCalls: 2},
+		{name: "another 422 is not", status: http.StatusUnprocessableEntity,
+			body: `{"success":false,"errors":[{"code":6002,"message":"A timeout was reached."}]}`, wantCalls: 1, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if calls.Add(1) == 1 {
+					w.WriteHeader(tt.status)
+					_, _ = w.Write([]byte(tt.body))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(cfResponse{Success: true, Result: "<html><body>rendered</body></html>"})
+			}))
+			defer ts.Close()
+
+			retriever := &CloudflareRetriever{AccountID: "test-account", APIToken: "test-token", BaseURL: ts.URL,
+				Timeout: 5 * time.Second, MaxRetries: 2, RetryDelay: 10 * time.Millisecond}
+			result, err := retriever.Retrieve(context.Background(), "https://example.com")
+			assert.Equal(t, tt.wantCalls, calls.Load())
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "422")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "<html><body>rendered</body></html>", string(result.Body))
+		})
+	}
 }
 
 func TestCloudflareRetriever_RateLimitHonoursRetryAfter(t *testing.T) {

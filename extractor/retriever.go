@@ -138,8 +138,11 @@ func (h *HTTPRetriever) Retrieve(ctx context.Context, reqURL string) (*RetrieveR
 }
 
 const (
-	cfDefaultBaseURL    = "https://api.cloudflare.com/client/v4"
-	cfDefaultWaitUntil  = "networkidle0"
+	cfDefaultBaseURL   = "https://api.cloudflare.com/client/v4"
+	cfDefaultWaitUntil = "networkidle0"
+	// Reddit keeps connections open, so networkidle0 waits out the whole timeout there, while an earlier point
+	// such as load ends in Reddit's own navigation; networkidle2 comes after the post and comments are rendered
+	cfRedditWaitUntil   = "networkidle2"
 	cfDefaultTimeout    = 60 * time.Second
 	cfDefaultRetryDelay = 11 * time.Second // free tier: 1 req / 10s — add a little headroom
 	cfMaxRetryDelay     = 30 * time.Second
@@ -154,6 +157,11 @@ const (
 // errCFRateLimited is returned by the single-attempt inner retrieve when the CF API signals rate limiting;
 // the outer Retrieve uses it to decide whether to back off and retry.
 var errCFRateLimited = errors.New("cloudflare rate limited")
+
+// errCFNavigated is returned by the single-attempt inner retrieve when the page navigated while Cloudflare's
+// browser was rendering it (status 422, "execution context was destroyed"), as pages that redirect or rewrite
+// their address from a script do; another attempt usually gets the page
+var errCFNavigated = errors.New("page navigated during rendering")
 
 // CloudflareRetriever fetches pages using Cloudflare Browser Rendering API.
 // it sends a POST to the /content endpoint which returns fully rendered HTML after JS execution.
@@ -203,7 +211,7 @@ type cfMeta struct {
 }
 
 // Retrieve fetches the URL via Cloudflare Browser Rendering /content endpoint.
-// on HTTP 429 it backs off and retries up to MaxRetries times, holding the caller's
+// on HTTP 429, or when the page navigated during rendering, it backs off and retries up to MaxRetries times, holding the caller's
 // connection open in the meantime. aborts early if the caller's context is canceled.
 // MaxRetries: 0 means no retries. RetryDelay: 0 falls back to the package default.
 func (c *CloudflareRetriever) Retrieve(ctx context.Context, reqURL string) (*RetrieveResult, error) {
@@ -220,7 +228,7 @@ func (c *CloudflareRetriever) Retrieve(ctx context.Context, reqURL string) (*Ret
 			return result, nil
 		}
 		lastErr = err
-		if !errors.Is(err, errCFRateLimited) {
+		if !errors.Is(err, errCFRateLimited) && !errors.Is(err, errCFNavigated) {
 			return nil, err
 		}
 		if attempt == maxRetries {
@@ -233,7 +241,7 @@ func (c *CloudflareRetriever) Retrieve(ctx context.Context, reqURL string) (*Ret
 		if delay > cfMaxRetryDelay {
 			delay = cfMaxRetryDelay
 		}
-		log.Printf("[INFO] cloudflare rate limited for %s, retry %d/%d after %s", reqURL, attempt+1, maxRetries, delay)
+		log.Printf("[INFO] %v for %s, retry %d/%d after %s", err, reqURL, attempt+1, maxRetries, delay)
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -252,9 +260,13 @@ func (c *CloudflareRetriever) doRetrieve(ctx context.Context, reqURL string) (*R
 	}
 	endpoint := fmt.Sprintf("%s/accounts/%s/browser-rendering/content", baseURL, c.AccountID)
 
+	waitUntil := cfDefaultWaitUntil
+	if isRedditURL(reqURL) {
+		waitUntil = cfRedditWaitUntil
+	}
 	cfReq := cfRequest{
 		URL:         reqURL,
-		GotoOptions: cfGotoOptions{WaitUntil: cfDefaultWaitUntil},
+		GotoOptions: cfGotoOptions{WaitUntil: waitUntil},
 	}
 	reqBody, err := json.Marshal(cfReq)
 	if err != nil {
@@ -289,6 +301,9 @@ func (c *CloudflareRetriever) doRetrieve(ctx context.Context, reqURL string) (*R
 		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
 		return nil, retryAfter, fmt.Errorf("%w: status 429", errCFRateLimited)
 	}
+	if resp.StatusCode == http.StatusUnprocessableEntity && bytes.Contains(bytes.ToLower(body), []byte("execution context was destroyed")) {
+		return nil, 0, fmt.Errorf("cloudflare: %w", errCFNavigated)
+	}
 	if resp.StatusCode != http.StatusOK {
 		bodySnippet := body
 		if len(bodySnippet) > 512 {
@@ -297,6 +312,7 @@ func (c *CloudflareRetriever) doRetrieve(ctx context.Context, reqURL string) (*R
 		return nil, 0, fmt.Errorf("cloudflare API error: status %d, body: %s", resp.StatusCode, string(bodySnippet))
 	}
 
+	finalURL := reqURL
 	// try JSON response format first: {"success": true, "result": "<html>"}
 	var cfResp cfResponse
 	if err = json.Unmarshal(body, &cfResp); err == nil {
@@ -310,6 +326,9 @@ func (c *CloudflareRetriever) doRetrieve(ctx context.Context, reqURL string) (*R
 				log.Printf("[WARN] cloudflare: %v", statusErr)
 				return nil, 0, statusErr
 			}
+		}
+		if cfResp.Meta != nil && isWebURL(cfResp.Meta.FinalURL) {
+			finalURL = cfResp.Meta.FinalURL
 		}
 		switch {
 		case cfResp.Success && cfResp.Result != "":
@@ -325,11 +344,11 @@ func (c *CloudflareRetriever) doRetrieve(ctx context.Context, reqURL string) (*R
 	header := make(http.Header)
 	header.Set("Content-Type", "text/html; charset=utf-8")
 
-	// note: URL is the original request URL, not the final URL after redirects;
-	// meta.finalUrl, when present, is used only in TargetStatusError
+	// URL is the final URL after redirects when Cloudflare reports one, as the HTTP retriever gives it, else the
+	// requested one
 	return &RetrieveResult{
 		Body:   body,
-		URL:    reqURL,
+		URL:    finalURL,
 		Header: header,
 	}, 0, nil
 }

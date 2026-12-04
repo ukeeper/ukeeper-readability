@@ -73,20 +73,20 @@ func (f *UReadability) retriever() Retriever {
 
 // pickRetriever decides which retriever should fetch the given URL based on routing config and an
 // optional pre-resolved rule. Falls back to the default retriever unless routesToCF says otherwise.
-func (f *UReadability) pickRetriever(rule *datastore.Rule) Retriever {
-	if f.routesToCF(rule) {
+func (f *UReadability) pickRetriever(rule *datastore.Rule, reqURL string) Retriever {
+	if f.routesToCF(rule, reqURL) {
 		return f.CFRetriever
 	}
 	return f.retriever()
 }
 
 // routesToCF reports whether the page goes through CFRetriever from the start: CFRetriever is set AND either
-// CFRouteAll is true or the rule explicitly asks for Cloudflare
-func (f *UReadability) routesToCF(rule *datastore.Rule) bool {
+// CFRouteAll is true, the rule explicitly asks for Cloudflare, or the page is on Reddit, which no rule changes
+func (f *UReadability) routesToCF(rule *datastore.Rule, reqURL string) bool {
 	if f.CFRetriever == nil {
 		return false
 	}
-	return f.CFRouteAll || (rule != nil && rule.UseCloudflare)
+	return f.CFRouteAll || (rule != nil && rule.UseCloudflare) || isRedditURL(reqURL)
 }
 
 // useCFFallback reports whether a failed direct fetch is retried through CFRetriever: CFFallback is set and the
@@ -117,6 +117,18 @@ func (f *UReadability) retrieveFallback(ctx context.Context, reqURL string, refu
 	}
 	log.Printf("[WARN] cloudflare fallback for %s failed, error=%v", reqURL, err)
 	return nil, refusal
+}
+
+// schemeHTTP and schemeHTTPS are the URL schemes of web addresses
+const (
+	schemeHTTP  = "http"
+	schemeHTTPS = "https"
+)
+
+// isWebURL reports whether s is an absolute http or https URL
+func isWebURL(s string) bool {
+	u, err := url.Parse(s)
+	return err == nil && (u.Scheme == schemeHTTP || u.Scheme == schemeHTTPS) && u.Host != ""
 }
 
 // Response from api calls
@@ -173,13 +185,41 @@ func (f *UReadability) extractWithRules(ctx context.Context, reqURL string, rule
 	if err != nil {
 		return nil, err
 	}
+	body, rule = f.redditPage(rb, body, rule)
 	return f.parse(ctx, reqURL, body, rb, rule)
+}
+
+// redditArticleRule reads the article redditArticle makes; parse leaves the title in its text, since the article
+// does not repeat the title
+var redditArticleRule = &datastore.Rule{Enabled: true, Content: "article"}
+
+// redditPage turns a fetched Reddit post page into the article redditArticle makes, with the rule that reads it,
+// unless a rule with a selector says how to read the page. a redd.it short link that Cloudflare reported no final
+// URL for takes the post's permalink, so the article's relative links resolve on www.reddit.com; every other link,
+// a share link to a comment included, keeps its own address. other pages are returned as they are
+func (f *UReadability) redditPage(rb *Response, body string, rule *datastore.Rule) (string, *datastore.Rule) {
+	if (rule != nil && strings.TrimSpace(rule.Content) != "") || !isRedditURL(rb.URL) {
+		return body, rule
+	}
+	page, permalink, ok := redditArticle(body)
+	if !ok {
+		return body, rule
+	}
+	if permalink != "" && isRedditShortLink(rb.URL) {
+		rb.URL = permalink
+	}
+	return page, redditArticleRule
 }
 
 // fetch retrieves the page and converts it to utf8, returning a Response with the final URL, content type and charset set
 func (f *UReadability) fetch(ctx context.Context, reqURL string, rule *datastore.Rule) (rb *Response, body string, err error) {
-	result, err := f.pickRetriever(rule).Retrieve(ctx, reqURL)
-	if err != nil && !f.routesToCF(rule) && f.useCFFallback(err) {
+	if f.CFRetriever != nil && isRedditURL(reqURL) && (rule == nil || strings.TrimSpace(rule.Content) == "") {
+		// the browser gets old.reddit.com pages in a layout redditArticle does not read; a rule with a selector
+		// reads the page from the host it was written for
+		reqURL = redditPageURL(reqURL)
+	}
+	result, err := f.pickRetriever(rule, reqURL).Retrieve(ctx, reqURL)
+	if err != nil && !f.routesToCF(rule, reqURL) && f.useCFFallback(err) {
 		result, err = f.retrieveFallback(ctx, reqURL, err)
 	}
 	if err != nil {
@@ -210,7 +250,7 @@ func (f *UReadability) parse(ctx context.Context, reqURL, body string, rb *Respo
 	// readeck has already dropped a heading that repeats the title; taking the title out again would cut it from
 	// the body, so it is taken out only of what the other parsers give
 	title := rb.Title
-	if strings.HasPrefix(rb.Rich, readeckWrapper) {
+	if strings.HasPrefix(rb.Rich, readeckWrapper) || rule == redditArticleRule {
 		title = ""
 	}
 	rb.Content = f.getText(rb.Content, title)
@@ -265,7 +305,7 @@ func metaImage(doc *goquery.Document, base *url.URL) string {
 				continue
 			}
 			u, err := base.Parse(val)
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+			if err != nil || (u.Scheme != schemeHTTP && u.Scheme != schemeHTTPS) {
 				continue
 			}
 			return u.String()
@@ -995,7 +1035,8 @@ func (f *UReadability) getContent(_ context.Context, body, pageURL string, rule 
 		return res, res, nil
 	}
 
-	if rule != nil {
+	// a rule with no selector only routes the page through Cloudflare, and the general parser reads it
+	if rule != nil && strings.TrimSpace(rule.Content) != "" {
 		log.Printf("[DEBUG] custom rule provided for %s: %v", pageURL, rule)
 		content, rich, err := customParser(body, pageURL, *rule)
 		if err == nil {
