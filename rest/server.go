@@ -158,12 +158,13 @@ func (s *Server) routes(frontendDir string) http.Handler {
 	router.Use(rest.RealIP)
 	router.Use(rest.AppInfo("ureadability", "Umputun", s.Version), rest.Ping)
 	router.Use(rest.Throttle(50))
-	router.Use(logger.New(logger.Log(log.Default()), logger.WithBody, logger.Prefix("[INFO]")).Handler)
+	router.Use(requestLogger)
 
 	router.Route(func(api *routegroup.Bundle) {
 		api.Mount("/api").Route(func(api *routegroup.Bundle) {
 			api.HandleFunc("GET /content/v1/parser", s.extractArticleEmulateReadability)
 			api.HandleFunc("POST /extract", s.extractArticle)
+			api.HandleFunc("POST /extract-html", s.extractSuppliedHTML)
 			api.HandleFunc("POST /auth", s.authFake)
 
 			// add protected group with its own set of middlewares
@@ -262,6 +263,53 @@ func (s *Server) extractArticle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rest.RenderJSON(w, &res)
+}
+
+// maxSuppliedHTML limits the request to /api/extract-html, a heavy page without its scripts is a few MiB
+const maxSuppliedHTML = 16 << 20
+
+// extractSuppliedHTML extracts the article from the html a client sends with the page URL, such as a page behind
+// a login as the reader's browser shows it, without fetching the page
+func (s *Server) extractSuppliedHTML(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxSuppliedHTML)
+	req := struct {
+		URL  string `json:"url"`
+		HTML string `json:"html"`
+	}{}
+	if err := rest.DecodeJSON(r, &req); err != nil {
+		if tooBig := (*http.MaxBytesError)(nil); errors.As(err, &tooBig) {
+			rest.SendErrorJSON(w, r, log.Default(), http.StatusRequestEntityTooLarge, err, "request is too large")
+			return
+		}
+		rest.SendErrorJSON(w, r, log.Default(), http.StatusBadRequest, err, "can't parse request")
+		return
+	}
+	if req.URL == "" || strings.TrimSpace(req.HTML) == "" {
+		rest.SendErrorJSON(w, r, log.Default(), http.StatusBadRequest, nil, "url and html are required")
+		return
+	}
+
+	res, err := s.Readability.ExtractHTML(r.Context(), req.URL, req.HTML)
+	if err != nil {
+		rest.SendErrorJSON(w, r, log.Default(), http.StatusBadRequest, err, "can't extract content")
+		return
+	}
+	rest.RenderJSON(w, &res)
+}
+
+// requestLogger logs every request, with its body except on /api/extract-html: the page sent there may be one only
+// its reader can see, a paid post for example, and stays out of the log
+func requestLogger(next http.Handler) http.Handler {
+	withBody := logger.New(logger.Log(log.Default()), logger.WithBody, logger.Prefix("[INFO]")).Handler(next)
+	noBody := logger.New(logger.Log(log.Default()), logger.Prefix("[INFO]")).Handler(next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// matched loosely, so a path the mux answers with a redirect or an error keeps its body out of the log too
+		if strings.Contains(strings.ToLower(r.URL.Path), "extract-html") {
+			noBody.ServeHTTP(w, r)
+			return
+		}
+		withBody.ServeHTTP(w, r)
+	})
 }
 
 // extractArticleEmulateReadability emulates readability API parse - https://www.readability.com/api/content/v1/parser?token=%s&url=%s

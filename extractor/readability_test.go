@@ -1420,3 +1420,79 @@ func TestGetContentMediaPageWithPictureButton(t *testing.T) {
 	assert.Contains(t, rich, "/a.jpg")
 	assert.Contains(t, rich, "/b.jpg")
 }
+
+func TestExtractHTML(t *testing.T) {
+	page, err := os.ReadFile("testdata/poiezdka-s-apple-maps.html")
+	require.NoError(t, err)
+	var fetches int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/2015/09/25/poiezdka-s-apple-maps/" {
+			fetches++
+			_, _ = w.Write(page)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ts.Close()
+	pageURL := ts.URL + "/2015/09/25/poiezdka-s-apple-maps/"
+
+	t.Run("same article as the fetched page, without a fetch", func(t *testing.T) {
+		lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+		fetched, err := lr.Extract(context.Background(), pageURL)
+		require.NoError(t, err)
+		fetches = 0
+
+		res, err := lr.ExtractHTML(context.Background(), pageURL, string(page))
+		require.NoError(t, err)
+		assert.Zero(t, fetches, "the page itself is not fetched")
+		assert.NotEmpty(t, res.Content)
+		assert.Equal(t, fetched.Content, res.Content)
+		assert.Equal(t, fetched.Rich, res.Rich)
+		assert.Equal(t, fetched.Title, res.Title)
+		assert.Equal(t, pageURL, res.URL)
+		assert.Equal(t, "text/html", res.ContentType)
+		assert.Equal(t, "utf-8", res.Charset)
+	})
+
+	t.Run("the rule for the url applies", func(t *testing.T) {
+		rule := datastore.Rule{Content: ".content p:first-of-type", Enabled: true}
+		rules := &mocks.RulesMock{GetFunc: func(_ context.Context, rURL string) (datastore.Rule, bool) {
+			return rule, rURL == pageURL
+		}}
+		lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200, Rules: rules}
+		byRule, err := lr.ExtractByRule(context.Background(), pageURL, &rule)
+		require.NoError(t, err)
+		plain := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+		general, err := plain.ExtractHTML(context.Background(), pageURL, string(page))
+		require.NoError(t, err)
+		require.NotEqual(t, general.Rich, byRule.Rich, "the rule must select something else than the general parser")
+
+		res, err := lr.ExtractHTML(context.Background(), pageURL, string(page))
+		require.NoError(t, err)
+		require.Len(t, rules.GetCalls(), 1)
+		assert.Equal(t, pageURL, rules.GetCalls()[0].RURL)
+		assert.Equal(t, byRule.Rich, res.Rich)
+	})
+
+	t.Run("a reddit post page becomes the post with its comments", func(t *testing.T) {
+		post, err := os.ReadFile("testdata/reddit-post.html")
+		require.NoError(t, err)
+		lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+		postURL := "https://www.reddit.com/r/testsub/comments/abc123/testing_the_converter/"
+		res, err := lr.ExtractHTML(context.Background(), postURL, string(post))
+		require.NoError(t, err)
+		assert.Equal(t, postURL, res.URL)
+		assert.Equal(t, "Testing the converter with a long title", res.Title)
+		assert.Contains(t, res.Content, "Top comment from alice.")
+		assert.NotContains(t, res.Content, "cookies")
+	})
+
+	t.Run("not a page url", func(t *testing.T) {
+		lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+		for _, u := range []string{"", "/relative/path", "file:///etc/passwd", "javascript:alert(1)", "https://", "http://[::1", "https://:443/article"} {
+			res, err := lr.ExtractHTML(context.Background(), u, string(page))
+			require.ErrorIs(t, err, ErrNotPageURL, u)
+			assert.Nil(t, res)
+		}
+	})
+}
