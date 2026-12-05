@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PuerkitoBio/goquery"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -68,6 +69,34 @@ func TestPlan(t *testing.T) {
 				require.NotNil(t, p.site)
 				assert.Equal(t, tt.wantSite, p.site.name())
 			}
+		})
+	}
+}
+
+func TestCleanFragmentAutolink(t *testing.T) {
+	tests := []struct{ name, in, want string }{
+		{"bracketed", `the [<a href="https://example.com/a/]">https://example.com/a/]</a> story`,
+			`the [<a href="https://example.com/a/">https://example.com/a/</a>] story`},
+		{"parenthesised with a full stop", `(see <a href="https://example.com/a).">https://example.com/a).</a>`,
+			`(see <a href="https://example.com/a">https://example.com/a</a>).`},
+		{"trailing comma", `<a href="https://example.com/a,">https://example.com/a,</a> then`,
+			`<a href="https://example.com/a">https://example.com/a</a>, then`},
+		{"balanced parentheses kept", `<a href="https://en.wikipedia.org/wiki/Go_(game)">https://en.wikipedia.org/wiki/Go_(game)</a>`,
+			`<a href="https://en.wikipedia.org/wiki/Go_(game)">https://en.wikipedia.org/wiki/Go_(game)</a>`},
+		{"balanced brackets kept", `<a href="http://[::1]">http://[::1]</a>`, `<a href="http://[::1]">http://[::1]</a>`},
+		{"link with its own text kept", `<a href="https://example.com/a]">the story]</a>`, `<a href="https://example.com/a]">the story]</a>`},
+		{"relative link kept", `<a href="/r/golang]">/r/golang]</a>`, `<a href="/r/golang]">/r/golang]</a>`},
+		{"other scheme kept", `<a href="mailto:a@example.com.">mailto:a@example.com.</a>`,
+			`<a href="mailto:a@example.com.">mailto:a@example.com.</a>`},
+		{"punctuation alone kept", `<a href="...">...</a>`, `<a href="...">...</a>`},
+		{"escaped text", `<a href="https://example.com/?a=1&amp;b=2)">https://example.com/?a=1&amp;b=2)</a>`,
+			`<a href="https://example.com/?a=1&amp;b=2">https://example.com/?a=1&amp;b=2</a>)`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			doc, err := goquery.NewDocumentFromReader(strings.NewReader("<div>" + tt.in + "</div>"))
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, cleanFragment(doc.Find("div").First()))
 		})
 	}
 }

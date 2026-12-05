@@ -123,7 +123,8 @@ func renderCommentLevel(comments []comment, depth int) string {
 
 // cleanFragment is the inner html of a post or comment text without scripts, styles, icons and buttons, with a
 // site's own web components (custom elements, whose names hold a dash) replaced by what they hold, and with only
-// the attributes text needs; classes, styles, sizes and data attributes are page layout, not text
+// the attributes text needs; classes, styles, sizes and data attributes are page layout, not text. a link a site
+// made of a bare address leaves the punctuation after the address out of the link (trimAutolink)
 func cleanFragment(s *goquery.Selection) string {
 	s = s.Clone()
 	s.Find("script, style, noscript, template, svg, button").Remove()
@@ -141,11 +142,51 @@ func cleanFragment(s *goquery.Selection) string {
 		}
 		n.Attr = kept
 	})
+	s.Find("a[href]").Each(func(_ int, a *goquery.Selection) { trimAutolink(a) })
 	h, err := s.Html()
 	if err != nil {
 		return ""
 	}
 	return strings.TrimSpace(h)
+}
+
+// trimAutolink moves the punctuation that ends a bare address out of the link a site made of it: Reddit links
+// "[https://example.com/a/]" with the closing bracket inside the link. a link whose text is its absolute http or
+// https address loses a trailing ".", ",", ";", ":", "!" or "?", and a ")" or "]" its address does not open, from
+// its address and its text alike, and that punctuation follows it as text. a link with text of its own keeps
+// the address its author gave
+func trimAutolink(a *goquery.Selection) {
+	href := a.AttrOr("href", "")
+	if a.Children().Length() > 0 || a.Text() != href {
+		return
+	}
+	link, tail := splitURLTail(href)
+	if tail == "" {
+		return
+	}
+	if u, err := url.Parse(link); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return
+	}
+	a.SetAttr("href", link)
+	a.SetText(link)
+	a.AfterHtml(html.EscapeString(tail))
+}
+
+// splitURLTail splits an address into the address and the punctuation that ends the sentence around it: trailing
+// ".", ",", ";", ":", "!" and "?", and a ")" or "]" with no opening one left before it in the address
+func splitURLTail(s string) (link, tail string) {
+	end := len(s)
+	for ; end > 0; end-- {
+		head := s[:end]
+		switch c := head[end-1]; {
+		case strings.IndexByte(".,;:!?", c) >= 0:
+		case c == ')' && strings.Count(head, "(") < strings.Count(head, ")"):
+		case c == ']' && strings.Count(head, "[") < strings.Count(head, "]"):
+		default:
+			return head, s[end:]
+		}
+	}
+	return "", s
 }
 
 // keptTextAttrs are the attributes cleanFragment keeps
