@@ -69,7 +69,7 @@ func TestRedditPageURL(t *testing.T) {
 }
 
 func TestRedditArticle(t *testing.T) {
-	body, err := os.ReadFile("testdata/reddit-post.html")
+	body, err := os.ReadFile("testdata/sites/reddit/post.html")
 	require.NoError(t, err)
 
 	page, permalink, ok := redditArticle(string(body))
@@ -151,7 +151,7 @@ func TestRedditPostMedia(t *testing.T) {
 }
 
 func TestRedditRoutedThroughCloudflare(t *testing.T) {
-	fixture, err := os.ReadFile("testdata/reddit-post.html")
+	fixture, err := os.ReadFile("testdata/sites/reddit/post.html")
 	require.NoError(t, err)
 	page := func(body string) func(context.Context, string) (*RetrieveResult, error) {
 		return func(_ context.Context, reqURL string) (*RetrieveResult, error) {

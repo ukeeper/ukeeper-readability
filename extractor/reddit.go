@@ -16,6 +16,29 @@ import (
 // browser gets is a shreddit page of web components, which readeck cannot read, so redditArticle turns it into
 // an article: the post, then its comments as the page shows them
 
+// reddit is the site of Reddit's pages
+type reddit struct{}
+
+func (reddit) name() string                   { return "reddit" }
+func (reddit) owns(host string) bool          { return isRedditHost(host) }
+func (reddit) match(pageURL string) bool      { return isRedditURL(pageURL) }
+func (reddit) fetchURL(pageURL string) string { return redditPageURL(pageURL) }
+func (reddit) browser() bool                  { return true }
+
+// article is the article redditArticle makes. a redd.it short link that Cloudflare reported no final URL for takes
+// the post's permalink, so the article's relative links resolve on www.reddit.com; every other link, a share link
+// to a comment included, keeps its own address
+func (reddit) article(body, pageURL string) (page, finalURL string, ok bool) {
+	page, permalink, ok := redditArticle(body)
+	if !ok {
+		return "", "", false
+	}
+	if permalink != "" && isRedditShortLink(pageURL) {
+		return page, permalink, true
+	}
+	return page, pageURL, true
+}
+
 // redditDomain is Reddit's own domain; its subdomains are Reddit too
 const redditDomain = "reddit.com"
 
@@ -26,7 +49,11 @@ func isRedditURL(pageURL string) bool {
 	if err != nil {
 		return false
 	}
-	host := strings.ToLower(u.Hostname())
+	return isRedditHost(strings.ToLower(u.Hostname()))
+}
+
+// isRedditHost reports whether the lower-case host is reddit.com, one of its subdomains, or redd.it or v.redd.it
+func isRedditHost(host string) bool {
 	return host == redditDomain || strings.HasSuffix(host, "."+redditDomain) || isRedditShortHost(host)
 }
 
@@ -80,20 +107,20 @@ func redditArticle(body string) (page, permalink string, ok bool) {
 	}
 	_, _ = b.WriteString(redditPostMedia(post))
 	if text := post.Find(`[slot="text-body"] [property="schema:articleBody"]`).First(); text.Length() > 0 {
-		_, _ = b.WriteString(redditFragment(text))
+		_, _ = b.WriteString(cleanFragment(text))
 	} else if text := post.Find(`div[slot="text-body"]`).First(); text.Length() > 0 {
-		_, _ = b.WriteString(redditFragment(text))
+		_, _ = b.WriteString(cleanFragment(text))
 	}
 
-	var comments strings.Builder
+	var comments []comment
 	doc.Find("shreddit-comment").Each(func(_ int, c *goquery.Selection) {
 		if c.ParentsFiltered("shreddit-comment").Length() == 0 {
-			_, _ = comments.WriteString(redditComment(c))
+			comments = append(comments, redditComment(c))
 		}
 	})
-	if comments.Len() > 0 {
+	if rendered := renderComments(comments); rendered != "" {
 		_, _ = b.WriteString("<h2>Comments</h2>")
-		_, _ = b.WriteString(comments.String())
+		_, _ = b.WriteString(rendered)
 	}
 	_, _ = b.WriteString("</article>")
 
@@ -110,8 +137,7 @@ func redditArticle(body string) (page, permalink string, ok bool) {
 			}
 		}
 	}
-	return fmt.Sprintf("<html><head><title>%s</title>%s</head><body>%s</body></html>", html.EscapeString(title), head.String(), b.String()),
-		permalink, true
+	return articlePage(title, head.String(), b.String()), permalink, true
 }
 
 // redditPagePost is the post of a post page: the post Reddit marks as shown on its comments page, or the only post
@@ -211,14 +237,13 @@ func redditFigure(src string) string {
 	return `<figure><img src="` + html.EscapeString(src) + `" alt=""/></figure>`
 }
 
-// redditComment is one comment with its author and score, and its replies nested under it. a comment with no
-// text, such as a deleted one, keeps only its replies, and so does a comment by AutoModerator, whose text is a
-// community's boilerplate while the replies to it are people's
-func redditComment(c *goquery.Selection) string {
-	var replies strings.Builder
+// redditComment is one comment with its author and score, and its replies nested under it. a comment by
+// AutoModerator keeps only its replies, since its text is a community's boilerplate while the replies to it are people's
+func redditComment(c *goquery.Selection) comment {
+	var replies []comment
 	c.Find("shreddit-comment").Each(func(_ int, r *goquery.Selection) {
 		if r.ParentsFiltered("shreddit-comment").First().IsSelection(c) {
-			_, _ = replies.WriteString(redditComment(r))
+			replies = append(replies, redditComment(r))
 		}
 	})
 
@@ -229,66 +254,18 @@ func redditComment(c *goquery.Selection) string {
 			return false
 		}
 		if s.ParentsFiltered("shreddit-comment").First().IsSelection(c) {
-			text = redditFragment(s)
+			text = cleanFragment(s)
 			return false
 		}
 		return true
 	})
-	if strings.TrimSpace(text) == "" && replies.Len() == 0 {
-		return ""
-	}
 
-	var b strings.Builder
-	_, _ = b.WriteString("<div>")
-	if text != "" {
-		head := "u/" + c.AttrOr("author", "[deleted]")
-		if n, err := strconv.Atoi(c.AttrOr("score", "")); err == nil {
-			head += " · " + plural(n, "point")
-		}
-		fmt.Fprintf(&b, "<p><b>%s</b></p>%s", html.EscapeString(head), text)
+	head := "u/" + c.AttrOr("author", "[deleted]")
+	if n, err := strconv.Atoi(c.AttrOr("score", "")); err == nil {
+		head += " · " + plural(n, "point")
 	}
-	if replies.Len() > 0 {
-		fmt.Fprintf(&b, "<blockquote>%s</blockquote>", replies.String())
-	}
-	_, _ = b.WriteString("</div>")
-	return b.String()
+	return comment{head: head, text: text, replies: replies}
 }
-
-// redditFragment is the inner html of a post or comment text without scripts, styles, icons and buttons, and with
-// Reddit's own web components (custom elements, whose names hold a dash) replaced by what they hold
-func redditFragment(s *goquery.Selection) string {
-	s = s.Clone()
-	s.Find("script, style, noscript, template, svg, button").Remove()
-	s.Find("*").Each(func(_ int, el *goquery.Selection) {
-		if strings.Contains(goquery.NodeName(el), "-") {
-			el.ReplaceWithSelection(el.Contents())
-			return
-		}
-		n := el.Get(0)
-		kept := n.Attr[:0]
-		for _, a := range n.Attr {
-			if keptRedditAttrs[a.Key] {
-				kept = append(kept, a)
-			}
-		}
-		n.Attr = kept
-	})
-	h, err := s.Html()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(h)
-}
-
-// keptRedditAttrs are the attributes a post or comment text keeps; Reddit's classes, styles, sizes and data
-// attributes are page layout, not text
-var keptRedditAttrs = func() map[string]bool {
-	m := map[string]bool{}
-	for a := range strings.FieldsSeq("href src alt title colspan rowspan start reversed") {
-		m[a] = true
-	}
-	return m
-}()
 
 // plural is the count with the noun, made plural with an "s" for any count but one
 func plural(n int, noun string) string {

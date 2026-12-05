@@ -708,7 +708,7 @@ func TestParseNoArticle(t *testing.T) {
 	// a page without an article gives empty content, and the response still carries the page's title
 	f := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
 	rb, err := f.parse(context.Background(), "http://example.com/p", `<html><head><title>T</title></head><body></body></html>`,
-		&Response{URL: "http://example.com/p"}, nil)
+		&Response{URL: "http://example.com/p"}, nil, "")
 	require.NoError(t, err)
 	assert.Equal(t, "T", rb.Title)
 	assert.Empty(t, rb.Content)
@@ -725,7 +725,7 @@ func TestParseMediaOnlyPage(t *testing.T) {
 	page := `<html><head><title>Photo</title><script>track()</script></head><body><article><img src="/photo.jpg" ` +
 		`srcset="/photo-2x.jpg 2x"><video poster="/poster.jpg" src="/clip.mp4"></video><script>more()</script></article>` +
 		`</body></html>`
-	rb, err := f.parse(context.Background(), ts.URL+"/p", page, &Response{URL: ts.URL + "/p"}, nil)
+	rb, err := f.parse(context.Background(), ts.URL+"/p", page, &Response{URL: ts.URL + "/p"}, nil, "")
 	require.NoError(t, err)
 	assert.Empty(t, rb.Content)
 	assert.Contains(t, rb.Rich, ts.URL+"/photo.jpg")
@@ -738,7 +738,7 @@ func TestParseMediaOnlyPage(t *testing.T) {
 	page = `<html><head><title>Photo 12</title><meta property="og:title" content="Sunset over the bay"></head><body>` +
 		"<article><h1>Sunset over\n\tthe bay!</h1>" + `<img src="/photo.jpg"><button>Share</button></article>` +
 		`<footer><p>(c) 2026 Example</p></footer></body></html>`
-	rb, err = f.parse(context.Background(), ts.URL+"/p", page, &Response{URL: ts.URL + "/p"}, nil)
+	rb, err = f.parse(context.Background(), ts.URL+"/p", page, &Response{URL: ts.URL + "/p"}, nil, "")
 	require.NoError(t, err)
 	assert.Contains(t, rb.Rich, ts.URL+"/photo.jpg", "the picture of a post whose only text repeats its title")
 }
@@ -829,7 +829,7 @@ func TestParseByRuleText(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			page := "<html><head><title>Post title</title></head><body><nav>menu</nav><article>" + tt.article + "</article></body></html>"
 			rule := &datastore.Rule{Content: tt.selector}
-			rb, err := f.parse(context.Background(), "https://example.com/a", page, &Response{URL: "https://example.com/a"}, rule)
+			rb, err := f.parse(context.Background(), "https://example.com/a", page, &Response{URL: "https://example.com/a"}, rule, "")
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, rb.Content)
 		})
@@ -886,7 +886,7 @@ func TestParseByRuleKeepsMediaOnlyMatch(t *testing.T) {
 		page := "<html><head><title>Post title</title></head><body><aside><p>" + sidebar + "</p></aside>" +
 			`<div class="post">` + media + "</div></body></html>"
 		rb, err := f.parse(context.Background(), "https://example.com/a", page, &Response{URL: "https://example.com/a"},
-			&datastore.Rule{Content: ".post"})
+			&datastore.Rule{Content: ".post"}, "")
 		require.NoError(t, err)
 		assert.NotContains(t, rb.Rich, "Subscribe", "the rule's match, not the general parser's choice")
 		assert.Contains(t, rb.Rich, ts.URL)
@@ -899,7 +899,7 @@ func TestParseByRuleFallsBackOnEmptyMatch(t *testing.T) {
 	page := "<html><head><title>Post title</title></head><body><div class=\"slot\">\n<!-- placeholder -->\n</div>" +
 		"<article><p>" + paragraph + "</p></article></body></html>"
 	rb, err := f.parse(context.Background(), "https://example.com/a", page, &Response{URL: "https://example.com/a"},
-		&datastore.Rule{Content: ".slot"})
+		&datastore.Rule{Content: ".slot"}, "")
 	require.NoError(t, err)
 	assert.Contains(t, rb.Content, "This paragraph is long enough")
 }
@@ -918,34 +918,34 @@ func TestParseLeadImage(t *testing.T) {
 	f := &UReadability{TimeOut: time.Second, SnippetSize: 200}
 
 	t.Run("og:image when the article has no picture", func(t *testing.T) {
-		rb, err := f.parse(context.Background(), ts.URL+"/post", page(""), &Response{URL: ts.URL + "/post"}, nil)
+		rb, err := f.parse(context.Background(), ts.URL+"/post", page(""), &Response{URL: ts.URL + "/post"}, nil, "")
 		require.NoError(t, err)
 		assert.Equal(t, ts.URL+"/og.png", rb.Image)
 		assert.Empty(t, rb.AllImages)
 	})
 	t.Run("relative og:image resolved against the final URL after a redirect", func(t *testing.T) {
 		rb, err := f.parse(context.Background(), ts.URL+"/short", strings.Replace(page(""), `content="/og.png"`, `content="og.png"`, 1),
-			&Response{URL: ts.URL + "/blog/post"}, nil)
+			&Response{URL: ts.URL + "/blog/post"}, nil, "")
 		require.NoError(t, err)
 		assert.Equal(t, ts.URL+"/blog/og.png", rb.Image)
 	})
 	t.Run("data: placeholder in the article does not hide og:image", func(t *testing.T) {
 		rb, err := f.parse(context.Background(), ts.URL+"/post",
 			page(`<img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">`),
-			&Response{URL: ts.URL + "/post"}, nil)
+			&Response{URL: ts.URL + "/post"}, nil, "")
 		require.NoError(t, err)
 		assert.Equal(t, ts.URL+"/og.png", rb.Image)
 		assert.Empty(t, rb.AllImages)
 	})
 	t.Run("picture in the article wins over og:image", func(t *testing.T) {
-		rb, err := f.parse(context.Background(), ts.URL+"/post", page(`<img src="`+ts.URL+`/body.png">`), &Response{URL: ts.URL + "/post"}, nil)
+		rb, err := f.parse(context.Background(), ts.URL+"/post", page(`<img src="`+ts.URL+`/body.png">`), &Response{URL: ts.URL + "/post"}, nil, "")
 		require.NoError(t, err)
 		assert.Equal(t, ts.URL+"/body.png", rb.Image)
 		assert.Equal(t, ts.URL+"/og.png", rb.PageImage, "the page's own picture is given apart")
 	})
 	t.Run("no page image without og:image", func(t *testing.T) {
 		rb, err := f.parse(context.Background(), ts.URL+"/post", strings.Replace(page(`<img src="`+ts.URL+`/body.png">`),
-			`<meta property="og:image" content="/og.png">`, "", 1), &Response{URL: ts.URL + "/post"}, nil)
+			`<meta property="og:image" content="/og.png">`, "", 1), &Response{URL: ts.URL + "/post"}, nil, "")
 		require.NoError(t, err)
 		assert.Equal(t, ts.URL+"/body.png", rb.Image)
 		assert.Empty(t, rb.PageImage, "the article's picture is not the page's own")
@@ -958,7 +958,7 @@ func TestParseGeneralKeepsUTF8(t *testing.T) {
 		strings.Repeat("The council met on Tuesday to discuss the new library, the park and the roads near the school. ", 3) +
 		`The café is in the centre of the town.</p></article></body></html>`
 	f := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
-	rb, err := f.parse(context.Background(), "https://example.com/a", page, &Response{URL: "https://example.com/a"}, nil)
+	rb, err := f.parse(context.Background(), "https://example.com/a", page, &Response{URL: "https://example.com/a"}, nil, "")
 	require.NoError(t, err)
 	assert.Contains(t, rb.Content, "The café is in the centre of the town.")
 	assert.Contains(t, rb.Rich, "The café is in the centre of the town.")
@@ -970,7 +970,7 @@ func TestParseGeneralResolvesSrcsetAndPoster(t *testing.T) {
 		`<p>` + text + `</p><video src="/v.mp4" poster="/poster.webp"></video><p>` + text + `</p></article></body></html>`
 	f := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
 	// the page was reached by a redirect: links resolve against the final URL, not the requested one
-	rb, err := f.parse(context.Background(), "https://short.example/x", page, &Response{URL: "https://example.com/post/"}, nil)
+	rb, err := f.parse(context.Background(), "https://short.example/x", page, &Response{URL: "https://example.com/post/"}, nil, "")
 	require.NoError(t, err)
 	assert.Contains(t, rb.Rich, `srcset="https://example.com/a.png 1x, https://example.com/b.png 2x"`)
 	assert.Contains(t, rb.Rich, `poster="https://example.com/poster.webp"`)
@@ -981,7 +981,7 @@ func TestParseGeneralKeepsTitleWordsInBody(t *testing.T) {
 	page := `<html><head><title>IBM Bob</title></head><body><article><h2>Welcome to IBM Bob: your partner</h2><p>` +
 		text + `</p><p>` + text + `</p></article></body></html>`
 	f := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
-	rb, err := f.parse(context.Background(), "https://example.com/a", page, &Response{URL: "https://example.com/a"}, nil)
+	rb, err := f.parse(context.Background(), "https://example.com/a", page, &Response{URL: "https://example.com/a"}, nil, "")
 	require.NoError(t, err)
 	require.True(t, strings.HasPrefix(rb.Rich, readeckWrapper), "readeck gave the article")
 	assert.Contains(t, rb.Content, "Welcome to IBM Bob: your partner")
@@ -1475,7 +1475,7 @@ func TestExtractHTML(t *testing.T) {
 	})
 
 	t.Run("a reddit post page becomes the post with its comments", func(t *testing.T) {
-		post, err := os.ReadFile("testdata/reddit-post.html")
+		post, err := os.ReadFile("testdata/sites/reddit/post.html")
 		require.NoError(t, err)
 		lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
 		postURL := "https://www.reddit.com/r/testsub/comments/abc123/testing_the_converter/"
@@ -1485,6 +1485,19 @@ func TestExtractHTML(t *testing.T) {
 		assert.Equal(t, "Testing the converter with a long title", res.Title)
 		assert.Contains(t, res.Content, "Top comment from alice.")
 		assert.NotContains(t, res.Content, "cookies")
+		assert.Equal(t, "site:reddit", res.Parser)
+	})
+
+	t.Run("a hacker news thread becomes the story with its comments", func(t *testing.T) {
+		thread, err := os.ReadFile("testdata/sites/hackernews/item.html")
+		require.NoError(t, err)
+		lr := UReadability{TimeOut: 30 * time.Second, SnippetSize: 200}
+		res, err := lr.ExtractHTML(context.Background(), "https://news.ycombinator.com/item?id=100", string(thread))
+		require.NoError(t, err)
+		assert.Equal(t, "site:hackernews", res.Parser)
+		assert.Equal(t, "Testing the converter with a story", res.Title)
+		assert.Contains(t, res.Content, "Reply from carol to bob.")
+		assert.NotContains(t, res.Rich, "<table")
 	})
 
 	t.Run("not a page url", func(t *testing.T) {

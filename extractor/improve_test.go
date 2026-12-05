@@ -145,6 +145,31 @@ func TestSuggestRule(t *testing.T) {
 		assert.Empty(t, client.CreateChatCompletionCalls(), "no model call for a page the converter reads")
 	})
 
+	t.Run("hosts a site's code reads are refused on every page", func(t *testing.T) {
+		client := &mocks.OpenAIClientMock{CreateChatCompletionFunc: answer(jsonSelector("div.copy"))}
+		retriever := &RetrieverMock{RetrieveFunc: func(_ context.Context, reqURL string) (*RetrieveResult, error) {
+			return &RetrieveResult{Body: []byte(`<html><body><table class="itemlist"><tr><td>a listing</td></tr></table></body></html>`),
+				URL: reqURL, Header: http.Header{"Content-Type": {"text/html"}}}, nil
+		}}
+		r := newSuggester(client, rulesStore())
+		r.Retriever = retriever
+		for _, listing := range []string{"https://news.ycombinator.com/news", "https://www.reddit.com/r/golang/", "https://old.reddit.com/"} {
+			_, err := r.SuggestRule(context.Background(), listing)
+			require.ErrorIs(t, err, ErrNoSelector, listing)
+		}
+		assert.Empty(t, retriever.RetrieveCalls(), "refused before fetching")
+		assert.Empty(t, client.CreateChatCompletionCalls())
+
+		redirected := &RetrieverMock{RetrieveFunc: func(context.Context, string) (*RetrieveResult, error) {
+			return &RetrieveResult{Body: []byte(`<html><body><p>front page</p></body></html>`), URL: "https://news.ycombinator.com/news",
+				Header: http.Header{"Content-Type": {"text/html"}}}, nil
+		}}
+		r.Retriever = redirected
+		_, err := r.SuggestRule(context.Background(), "https://example.com/go/hn")
+		require.ErrorIs(t, err, ErrNoSelector, "a link that leads to such a host")
+		assert.Empty(t, client.CreateChatCompletionCalls())
+	})
+
 	t.Run("custom model", func(t *testing.T) {
 		ts := suggestServer(t, storyPage())
 		client := &mocks.OpenAIClientMock{CreateChatCompletionFunc: answer(jsonSelector("div.copy"))}

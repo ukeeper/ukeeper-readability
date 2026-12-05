@@ -1,0 +1,163 @@
+package extractor
+
+import (
+	"fmt"
+	"html"
+	"net/url"
+	"strings"
+
+	"github.com/PuerkitoBio/goquery"
+
+	"github.com/ukeeper/ukeeper-readability/datastore"
+)
+
+// site is a website whose pages readeck cannot read, such as a discussion of nested comments, and which code of
+// its own turns into an article instead. a rule with a selector for the page still decides how the page is read
+type site interface {
+	// name is the site's name in Response.Parser and the log, as "reddit"
+	name() string
+	// owns reports whether the host is the site's, whatever page of it the URL names
+	owns(host string) bool
+	// match reports whether the URL is a page the site's code reads
+	match(pageURL string) bool
+	// fetchURL is the address the page is fetched from, such as the host whose layout article reads
+	fetchURL(pageURL string) string
+	// browser reports whether the site's pages are always fetched through CFRetriever when it is set
+	browser() bool
+	// article turns the fetched page into a page holding a <title> and one <article>; finalURL is the address
+	// the article's links resolve against, pageURL unless the page names a better one. ok is false when the page
+	// is not one article can read, and the page is then parsed as any other
+	article(body, pageURL string) (page, finalURL string, ok bool)
+}
+
+// sites are the websites with code of their own
+var sites = []site{reddit{}, hackerNews{}}
+
+// siteFor is the site the URL belongs to, nil for any other page
+func siteFor(pageURL string) site {
+	for _, s := range sites {
+		if s.match(pageURL) {
+			return s
+		}
+	}
+	return nil
+}
+
+// siteOwning is the site that owns the URL's host, nil for any other host
+func siteOwning(pageURL string) site {
+	u, err := url.Parse(pageURL)
+	if err != nil {
+		return nil
+	}
+	host := strings.ToLower(u.Hostname())
+	for _, s := range sites {
+		if s.owns(host) {
+			return s
+		}
+	}
+	return nil
+}
+
+// siteArticleRule reads the article a site makes; parse leaves the title in its text, since the article does not
+// repeat the title
+var siteArticleRule = &datastore.Rule{Enabled: true, Content: "article"}
+
+// hasSelector reports whether the rule says how to read the page with a selector of its own
+func hasSelector(rule *datastore.Rule) bool {
+	return rule != nil && strings.TrimSpace(rule.Content) != ""
+}
+
+// comment is one comment of a discussion, with the replies to it
+type comment struct {
+	head    string // the line above the text, such as the author and the date
+	text    string // html of the comment's text, empty for a deleted comment
+	replies []comment
+}
+
+// maxCommentDepth is how many quotes deep replies nest; a deeper reply stays at this depth, after the one it answers,
+// so a long chain of replies keeps the width of a Kindle page
+const maxCommentDepth = 8
+
+// renderComments is the html of comments: each in a div, its head in bold, its text, and its replies nested in a
+// blockquote under it, at most maxCommentDepth deep. a comment without text keeps only its replies, and one without
+// either is left out
+func renderComments(comments []comment) string {
+	return renderCommentLevel(comments, 0)
+}
+
+// renderCommentLevel is renderComments for comments inside depth blockquotes; at maxCommentDepth each comment's
+// replies follow it at the same depth, in the order they are read
+func renderCommentLevel(comments []comment, depth int) string {
+	var b strings.Builder
+	for _, c := range comments {
+		var replies string
+		flat := depth >= maxCommentDepth
+		if flat {
+			replies = renderCommentLevel(c.replies, depth)
+		} else {
+			replies = renderCommentLevel(c.replies, depth+1)
+		}
+		if strings.TrimSpace(c.text) == "" && replies == "" {
+			continue
+		}
+		switch {
+		case c.text != "":
+			fmt.Fprintf(&b, "<div><p><b>%s</b></p>%s", html.EscapeString(c.head), c.text)
+		case flat:
+			_, _ = b.WriteString(replies) // no text, at the deepest level: only its replies, in its place
+			continue
+		default:
+			_, _ = b.WriteString("<div>")
+		}
+		switch {
+		case replies == "":
+			_, _ = b.WriteString("</div>")
+		case flat:
+			_, _ = b.WriteString("</div>" + replies)
+		default:
+			fmt.Fprintf(&b, "<blockquote>%s</blockquote></div>", replies)
+		}
+	}
+	return b.String()
+}
+
+// cleanFragment is the inner html of a post or comment text without scripts, styles, icons and buttons, with a
+// site's own web components (custom elements, whose names hold a dash) replaced by what they hold, and with only
+// the attributes text needs; classes, styles, sizes and data attributes are page layout, not text
+func cleanFragment(s *goquery.Selection) string {
+	s = s.Clone()
+	s.Find("script, style, noscript, template, svg, button").Remove()
+	s.Find("*").Each(func(_ int, el *goquery.Selection) {
+		if strings.Contains(goquery.NodeName(el), "-") {
+			el.ReplaceWithSelection(el.Contents())
+			return
+		}
+		n := el.Get(0)
+		kept := n.Attr[:0]
+		for _, a := range n.Attr {
+			if keptTextAttrs[a.Key] {
+				kept = append(kept, a)
+			}
+		}
+		n.Attr = kept
+	})
+	h, err := s.Html()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(h)
+}
+
+// keptTextAttrs are the attributes cleanFragment keeps
+var keptTextAttrs = func() map[string]bool {
+	m := map[string]bool{}
+	for a := range strings.FieldsSeq("href src alt title colspan rowspan start reversed") {
+		m[a] = true
+	}
+	return m
+}()
+
+// articlePage is a page with the title, the meta tags of head, which hold the page's own pictures, and the article
+func articlePage(title, head, article string) string {
+	return fmt.Sprintf("<html><head><title>%s</title>%s</head><body>%s</body></html>", html.EscapeString(title), head, article)
+}
