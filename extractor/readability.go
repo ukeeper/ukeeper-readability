@@ -85,26 +85,38 @@ func (f *UReadability) archiveRetriever() Retriever {
 	return f.defaultArchive
 }
 
-// pickRetriever decides which retriever should fetch the given URL based on routing config and an
-// optional pre-resolved rule: the Wayback Machine for a rule that asks for it, whatever else is set, else
-// CFRetriever when routesToCF says so, else the default retriever
-func (f *UReadability) pickRetriever(rule *datastore.Rule, reqURL string) Retriever {
-	if rule != nil && rule.UseArchive {
-		return f.archiveRetriever()
-	}
-	if f.routesToCF(rule, reqURL) {
-		return f.CFRetriever
-	}
-	return f.retriever()
+// fetchPlan is how a page is fetched and read, decided once from the request URL, the rule and the routing
+// settings: the address to fetch, the retriever, whether a refusal is retried through Cloudflare, and the site
+// whose code reads the page
+type fetchPlan struct {
+	url        string    // the address to fetch, the site's own when its code reads the page
+	retriever  Retriever // the Wayback Machine, CFRetriever or the default retriever
+	cfFallback bool      // a 403 or 429 from the retriever is retried through CFRetriever
+	site       site      // the site of the request URL, nil for any other page
 }
 
-// routesToCF reports whether the page goes through CFRetriever from the start: CFRetriever is set AND either
-// CFRouteAll is true, the rule explicitly asks for Cloudflare, or the page is on Reddit, which no rule changes
-func (f *UReadability) routesToCF(rule *datastore.Rule, reqURL string) bool {
-	if f.CFRetriever == nil {
-		return false
+// plan decides how to fetch reqURL. the Wayback Machine fetches the page for a rule that asks for it, whatever else
+// is set; else CFRetriever, when it is set and CFRouteAll is true, the rule asks for Cloudflare or the page is on a
+// site that needs a browser, which no rule changes; else the default retriever, whose refusals go through
+// Cloudflare when CFFallback is set. a site's page is fetched from the address the site gives, such as Reddit's www
+// host, unless a rule with a selector reads it from the host it was written for, or the site needs a browser and
+// none is set
+func (f *UReadability) plan(reqURL string, rule *datastore.Rule) fetchPlan {
+	p := fetchPlan{url: reqURL, site: siteFor(reqURL)}
+	browser := p.site != nil && p.site.browser()
+	if p.site != nil && !hasSelector(rule) && (f.CFRetriever != nil || !browser) {
+		p.url = p.site.fetchURL(reqURL)
 	}
-	return f.CFRouteAll || (rule != nil && rule.UseCloudflare) || isRedditURL(reqURL)
+	switch {
+	case rule != nil && rule.UseArchive:
+		p.retriever = f.archiveRetriever()
+	case f.CFRetriever != nil && (f.CFRouteAll || rule != nil && rule.UseCloudflare || browser):
+		p.retriever = f.CFRetriever
+	default:
+		p.retriever = f.retriever()
+		p.cfFallback = f.CFFallback && f.CFRetriever != nil
+	}
+	return p
 }
 
 // useCFFallback reports whether a failed direct fetch is retried through CFRetriever: CFFallback is set and the
@@ -159,6 +171,7 @@ type Response struct {
 	Excerpt     string   `json:"excerpt"`
 	Image       string   `json:"lead_image_url"`
 	PageImage   string   `json:"page_image,omitempty"` // the picture the page declares for itself, as og:image
+	Parser      string   `json:"parser,omitempty"`     // what read the article: site:<name>, rule, readeck, readeck-hidden or media-only
 	AllImages   []string `json:"images"`
 	AllLinks    []string `json:"links"`
 	ContentType string   `json:"type"`
@@ -209,8 +222,9 @@ func (f *UReadability) ExtractHTML(ctx context.Context, reqURL, body string) (*R
 		}
 	}
 	rb := &Response{URL: reqURL, ContentType: DefaultContentType, Charset: DefaultEncoding}
-	body, rule = f.redditPage(rb, body, rule) // a Reddit post page from a browser is read as a fetched one is
-	return f.parse(ctx, reqURL, body, rb, rule)
+	// a page of a site with code of its own, as a Reddit post or a Hacker News thread, is read as a fetched one is
+	body, rule, parser := f.siteArticle(fetchPlan{url: reqURL, site: siteFor(reqURL)}, rb, body, rule)
+	return f.parse(ctx, reqURL, body, rb, rule, parser)
 }
 
 // extractWithRules is the core function that handles extraction with or without a specific rule
@@ -225,46 +239,50 @@ func (f *UReadability) extractWithRules(ctx context.Context, reqURL string, rule
 		}
 	}
 
-	rb, body, err := f.fetch(ctx, reqURL, rule)
+	p := f.plan(reqURL, rule)
+	rb, body, err := f.fetch(ctx, p)
 	if err != nil {
 		return nil, err
 	}
-	body, rule = f.redditPage(rb, body, rule)
-	return f.parse(ctx, reqURL, body, rb, rule)
+	body, rule, parser := f.siteArticle(p, rb, body, rule)
+	return f.parse(ctx, reqURL, body, rb, rule, parser)
 }
 
-// redditArticleRule reads the article redditArticle makes; parse leaves the title in its text, since the article
-// does not repeat the title
-var redditArticleRule = &datastore.Rule{Enabled: true, Content: "article"}
-
-// redditPage turns a fetched Reddit post page into the article redditArticle makes, with the rule that reads it,
-// unless a rule with a selector says how to read the page. a redd.it short link that Cloudflare reported no final
-// URL for takes the post's permalink, so the article's relative links resolve on www.reddit.com; every other link,
-// a share link to a comment included, keeps its own address. other pages are returned as they are
-func (f *UReadability) redditPage(rb *Response, body string, rule *datastore.Rule) (string, *datastore.Rule) {
-	if (rule != nil && strings.TrimSpace(rule.Content) != "") || !isRedditURL(rb.URL) {
-		return body, rule
+// siteArticle turns a fetched page of a site with code of its own, by the final URL or else the request URL, into
+// the article the site makes, with the rule that reads it and the parser name "site:<name>". a rule with a selector
+// reads the page itself while its selector finds an article; when it does not, the site's code reads the page. a
+// page the site's code cannot read goes to the general parser with a warning. rb.URL takes the address the site
+// gives for the article. other pages are returned as they are, with no parser name
+func (f *UReadability) siteArticle(p fetchPlan, rb *Response, body string, rule *datastore.Rule) (page string, read *datastore.Rule, parser string) {
+	s := siteFor(rb.URL)
+	if s == nil {
+		s = p.site
 	}
-	page, permalink, ok := redditArticle(body)
+	if s == nil {
+		return body, rule, ""
+	}
+	if hasSelector(rule) {
+		res, err := extractWithSelector(body, rule.Content, rule.Excludes)
+		if err == nil && hasArticle(res) {
+			return body, rule, ""
+		}
+		log.Printf("[WARN] the rule for %s found no article in %s, reading it with the %s code", rule.Domain, rb.URL, s.name())
+	}
+	page, finalURL, ok := s.article(body, rb.URL)
 	if !ok {
-		return body, rule
+		log.Printf("[WARN] the %s code could not read %s, using the general parser", s.name(), rb.URL)
+		return body, rule, ""
 	}
-	if permalink != "" && isRedditShortLink(rb.URL) {
-		rb.URL = permalink
-	}
-	return page, redditArticleRule
+	rb.URL = finalURL
+	return page, siteArticleRule, parserSite + s.name()
 }
 
-// fetch retrieves the page and converts it to utf8, returning a Response with the final URL, content type and charset set
-func (f *UReadability) fetch(ctx context.Context, reqURL string, rule *datastore.Rule) (rb *Response, body string, err error) {
-	if f.CFRetriever != nil && isRedditURL(reqURL) && (rule == nil || strings.TrimSpace(rule.Content) == "") {
-		// the browser gets old.reddit.com pages in a layout redditArticle does not read; a rule with a selector
-		// reads the page from the host it was written for
-		reqURL = redditPageURL(reqURL)
-	}
-	result, err := f.pickRetriever(rule, reqURL).Retrieve(ctx, reqURL)
-	if err != nil && !f.routesToCF(rule, reqURL) && (rule == nil || !rule.UseArchive) && f.useCFFallback(err) {
-		result, err = f.retrieveFallback(ctx, reqURL, err)
+// fetch retrieves the page as the plan says and converts it to utf8, returning a Response with the final URL,
+// content type and charset set
+func (f *UReadability) fetch(ctx context.Context, p fetchPlan) (rb *Response, body string, err error) {
+	result, err := p.retriever.Retrieve(ctx, p.url)
+	if err != nil && p.cfFallback && f.useCFFallback(err) {
+		result, err = f.retrieveFallback(ctx, p.url, err)
 	}
 	if err != nil {
 		return nil, "", err
@@ -274,9 +292,14 @@ func (f *UReadability) fetch(ctx context.Context, reqURL string, rule *datastore
 	return rb, body, nil
 }
 
-// parse extracts the article from the fetched body into rb, using the rule when it is given
-func (f *UReadability) parse(ctx context.Context, reqURL, body string, rb *Response, rule *datastore.Rule) (*Response, error) {
-	rb.Content, rb.Rich = f.getContent(ctx, body, rb.URL, rule)
+// parse extracts the article from the fetched body into rb, using the rule when it is given; parser names a site
+// whose code made the body, empty for a page as fetched
+func (f *UReadability) parse(ctx context.Context, reqURL, body string, rb *Response, rule *datastore.Rule, parser string) (*Response, error) {
+	var read string
+	rb.Content, rb.Rich, read = f.readContent(body, rb.URL, rule)
+	if rb.Parser = parser; parser == "" {
+		rb.Parser = read
+	}
 
 	dbody, err := goquery.NewDocumentFromReader(strings.NewReader(body))
 	if err != nil {
@@ -294,7 +317,7 @@ func (f *UReadability) parse(ctx context.Context, reqURL, body string, rb *Respo
 	// readeck has already dropped a heading that repeats the title; taking the title out again would cut it from
 	// the body, so it is taken out only of what the other parsers give
 	title := rb.Title
-	if strings.HasPrefix(rb.Rich, readeckWrapper) || rule == redditArticleRule {
+	if strings.HasPrefix(rb.Rich, readeckWrapper) || strings.HasPrefix(rb.Parser, parserSite) {
 		title = ""
 	}
 	rb.Content = f.getText(rb.Content, title)
@@ -1069,32 +1092,47 @@ func mapSrcset(srcset string, fn func(addr string) string) string {
 	return strings.Join(out, ", ")
 }
 
-// getContent retrieves the article from raw body string: content is the html the caller turns into the article
-// text with getText, once; rich is the html returned in the response. pageURL is the page's address after
-// redirects, which the general parser resolves relative links against.
-// if rule is provided, it tries the custom rule first and falls back to the general parser on failure.
-// rule lookup for a given URL is done upstream in extractWithRules.
+// names of what read an article, as Response.Parser gives them: a site's code, with the site's name after the
+// prefix, a rule's selector, readeck on the page as it is or with its hidden elements shown, or nothing, when the
+// page holds only pictures, video or embeds
+const (
+	parserSite          = "site:"
+	parserRule          = "rule"
+	parserReadeck       = "readeck"
+	parserReadeckHidden = "readeck-hidden"
+	parserMediaOnly     = "media-only"
+)
+
+// getContent is readContent without the parser name
 func (f *UReadability) getContent(_ context.Context, body, pageURL string, rule *datastore.Rule) (content, rich string) {
+	content, rich, _ = f.readContent(body, pageURL, rule)
+	return content, rich
+}
+
+// readContent extracts the article from body with the rule's selector, and with the general parser when there is
+// no selector or it finds nothing, and returns what read it, one of the parser names
+func (f *UReadability) readContent(body, pageURL string, rule *datastore.Rule) (content, rich, parser string) {
 	// general parser
-	genParser := func(body, pageURL string) (content, rich string) {
+	genParser := func(body, pageURL string) (content, rich, parser string) {
 		page, anchors := hideSubstackFootnoteAnchors(body)
+		parser = parserReadeck
 		article, size, ok := readeckArticle(page, pageURL)
 		if !ok || size < minReadeckText {
 			// readeck found nothing, or so little text that the article may be hidden on the page until a script
 			// shows it: the page is parsed again with its hidden elements shown, and the longer text wins
 			log.Printf("[DEBUG] little or no article found in %s by readeck, parsing it with hidden elements shown", pageURL)
 			if shown, shownSize, sok := readeckArticle(page, pageURL, showHidden); sok && (!ok || shownSize > size) {
-				article, ok = shown, true
+				article, ok, parser = shown, true, parserReadeckHidden
 			}
 		}
 		if !ok {
 			// readeck finds no article only on a page where it finds no text; pictures or video on it are kept as rich
 			log.Printf("[DEBUG] no article found in %s", pageURL)
-			return "", mediaOnly(body, pageURL)
+			return "", mediaOnly(body, pageURL), parserMediaOnly
 		}
 		// the footnotes of a Substack post go to rich only, as the text of the article does not include them
 		article = restoreSubstackFootnoteAnchors(article, anchors)
-		return article, appendReferencedNotes(body, appendSubstackFootnotes(body, article))
+		return article, appendReferencedNotes(body, appendSubstackFootnotes(body, article)), parser
 	}
 
 	// custom rules parser
@@ -1112,11 +1150,11 @@ func (f *UReadability) getContent(_ context.Context, body, pageURL string, rule 
 	}
 
 	// a rule with no selector only routes the page through Cloudflare, and the general parser reads it
-	if rule != nil && strings.TrimSpace(rule.Content) != "" {
+	if hasSelector(rule) {
 		log.Printf("[DEBUG] custom rule provided for %s: %v", pageURL, rule)
 		content, rich, err := customParser(body, pageURL, *rule)
 		if err == nil {
-			return content, rich
+			return content, rich, parserRule
 		}
 		log.Printf("[WARN] custom extractor failed for %s, error=%v", pageURL, err) // back to general parser
 	}

@@ -49,6 +49,10 @@ A rule with `use_cloudflare` set may leave its content selector empty: it then o
 
 Reddit pages always go through Cloudflare when it is configured, whatever the rules say, since Reddit refuses requests from server addresses. Links on old.reddit.com and other Reddit hosts are fetched from www.reddit.com (redd.it and v.redd.it short links go through Cloudflare too), and a post page becomes an article with the post (its text, picture, video poster or link) followed by the comments the page shows, replies nested under their comment. A rule with a content selector for a Reddit domain reads the page itself instead.
 
+Hacker News item pages (`news.ycombinator.com/item?id=...`) are fetched directly and become an article with the story or comment at the top (its points, author, date, link and text) followed by the comments in the order the page ranks them, each reply nested under its comment. A poll lists its options with their points, a comment's own page links the story it is on, and a flagged, dead or deleted comment keeps only its replies. The page lays the discussion out as one table per comment with spacer pictures for the indent; none of that reaches the article. When a thread is split over several pages, the article holds the first one and ends with a link to the rest.
+
+On Reddit and Hacker News, replies nest at most 8 quotes deep; a deeper reply follows the one it answers at that depth, so a long chain keeps the width of an e-reader page. A rule with a content selector for one of these sites reads the page itself while its selector finds an article; when the selector finds nothing, the site's own code reads the page. A page of such a site that its code cannot read, such as a listing, is read by the general parser.
+
 When Cloudflare credentials are not set, the service uses a standard HTTP client for everything (default). On HTTP 429 (rate limit), or when a page navigates while Cloudflare renders it, the service automatically retries with exponential backoff and respects the `Retry-After` header.
 
 ### Wayback Machine copies (per rule)
@@ -63,6 +67,8 @@ Some sites challenge every automated request, Cloudflare's browser included. A r
     POST /api/extract-html {url: http://aa.com/blah, html: "<html>..."}  - extract content from the page html the client sends
     POST /api/content-parsed-wrong?url=http://aa.com/blah - ask OpenAI for a rule for a page that is parsed wrong (credentials required)
 
+The extracted article carries `parser`, what read it: `site:reddit` or `site:hackernews` for a site's own code, `rule` for a rule's content selector, `readeck` for the general parser, `readeck-hidden` when the general parser read the page with its hidden elements shown, and `media-only` for a page with no text, only pictures, video or embeds.
+
 When the target page answers with a 4xx or 5xx status (after redirects), nothing is extracted, summarised or stored, and the extraction endpoints answer `424 Failed Dependency` with the status of the page:
 
 ```json
@@ -73,11 +79,11 @@ The URL in `error` is the final URL after redirects when it is known, otherwise 
 
 A target that answers with an image, a PDF or `application/octet-stream` is not extracted either, and the three extraction endpoints answer `400` with `{"error": "can't extract content"}`. Other content types are extracted as before, since many servers label text pages wrongly. Cloudflare Browser Rendering does not report the target's content type, so this check applies to the default HTTP retriever only.
 
-`POST /api/extract-html` does not fetch the page: it extracts the article from the html in the request, as UTF-8, with the rule for the URL's domain, so a page behind a login can be extracted as the reader's browser shows it. The request is limited to 16 MiB and its body is not written to the request log. Pictures are still downloaded from their URLs to pick the lead image.
+`POST /api/extract-html` does not fetch the page: it extracts the article from the html in the request, as UTF-8, with the rule for the URL's domain, so a page behind a login can be extracted as the reader's browser shows it. The request is limited to 16 MiB and its body is not written to the request log. Pictures are still downloaded from their URLs to pick the lead image. A Reddit or Hacker News page is read by its site's code, as a fetched one is.
 
 Summary generation requires the server token to be set and an OpenAI API key. Summaries are cached in MongoDB for 30 days, keyed by model, prompt and article text; a TTL index removes expired ones. When the key is set, rule previews in the web UI also show a summary.
 
-`POST /api/content-parsed-wrong` uses the same credentials as the rule management routes and calls OpenAI only when it is requested, never during normal extraction. The model gets an outline of the page body and suggests a CSS selector for the article. The selector is applied to the page and accepted only when it matches a plausible amount of text, not nearly the whole page and not what is extracted now; up to three suggestions are tried. The response holds the selector, the page extracted with it and `saved`. When the domain has no rule yet, the selector is stored as a **disabled** rule, so nothing changes for readers until it is reviewed and enabled in the web UI. When the domain already has a rule, enabled or not, that rule is left as it is and only the suggestion is returned.
+`POST /api/content-parsed-wrong` uses the same credentials as the rule management routes and calls OpenAI only when it is requested, never during normal extraction. The model gets an outline of the page body and suggests a CSS selector for the article. The selector is applied to the page and accepted only when it matches a plausible amount of text, not nearly the whole page and not what is extracted now; up to three suggestions are tried. The response holds the selector, the page extracted with it and `saved`. When the domain has no rule yet, the selector is stored as a **disabled** rule, so nothing changes for readers until it is reviewed and enabled in the web UI. When the domain already has a rule, enabled or not, that rule is left as it is and only the suggestion is returned. Pages of Reddit and Hacker News are refused with `422`, like a page no selector is found for, listings included, since a rule for their hosts would replace the code that reads every post.
 
 ## Development
 

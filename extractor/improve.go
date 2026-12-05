@@ -56,6 +56,10 @@ type attempt struct {
 	reason   string
 }
 
+// errSiteCode refuses a suggestion for a host whose pages code of its own reads: a rule with a selector for the host
+// would replace that code on every page of it, a listing suggested for being read badly included
+var errSiteCode = fmt.Errorf("%w: pages of this site are read by its own code", ErrNoSelector)
+
 // SuggestRule asks the model for a CSS selector of the article on the page, for a page the general
 // parser got wrong. The selector is applied to the page and has to match a plausible amount of text
 // before it is accepted. When the domain has no rule yet, it is stored as a disabled rule, so
@@ -69,6 +73,9 @@ func (f *UReadability) SuggestRule(ctx context.Context, reqURL string) (*Suggest
 	if err != nil {
 		return nil, fmt.Errorf("parse url %q: %w", reqURL, err)
 	}
+	if siteOwning(reqURL) != nil {
+		return nil, errSiteCode
+	}
 
 	var rule *datastore.Rule // the enabled rule, as extraction would use it
 	if f.Rules != nil {
@@ -77,13 +84,12 @@ func (f *UReadability) SuggestRule(ctx context.Context, reqURL string) (*Suggest
 		}
 	}
 
-	rb, body, err := f.fetch(ctx, reqURL, rule)
+	rb, body, err := f.fetch(ctx, f.plan(reqURL, rule))
 	if err != nil {
 		return nil, err
 	}
-	if _, conv := f.redditPage(&Response{URL: rb.URL}, body, rule); conv == redditArticleRule {
-		// a selector rule for Reddit would replace the converter for every post
-		return nil, fmt.Errorf("%w: Reddit post pages are read by the built-in converter", ErrNoSelector)
+	if siteOwning(rb.URL) != nil {
+		return nil, errSiteCode
 	}
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(body))
 	if err != nil {
@@ -115,7 +121,7 @@ func (f *UReadability) SuggestRule(ctx context.Context, reqURL string) (*Suggest
 			continue
 		}
 
-		resp, err := f.parse(ctx, reqURL, body, rb, &datastore.Rule{Content: selector, Excludes: excludes, Enabled: true})
+		resp, err := f.parse(ctx, reqURL, body, rb, &datastore.Rule{Content: selector, Excludes: excludes, Enabled: true}, "")
 		if err != nil {
 			return nil, err
 		}
