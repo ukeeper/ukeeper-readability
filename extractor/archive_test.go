@@ -39,6 +39,7 @@ func TestArchiveRetriever(t *testing.T) {
 		wantErr   string
 		noArchive bool
 		binary    bool
+		later     bool // the Wayback Machine is unavailable for now, so asking again may succeed
 	}{
 		{name: "newest copy",
 			index: func(w http.ResponseWriter) { _, _ = w.Write([]byte("20251207180745\n")) },
@@ -79,10 +80,26 @@ func TestArchiveRetriever(t *testing.T) {
 			noArchive: true},
 		{name: "index unavailable",
 			index:   func(w http.ResponseWriter) { w.WriteHeader(http.StatusServiceUnavailable) },
-			wantErr: "wayback machine: index for " + pageURL + ": status 503"},
+			wantErr: "wayback machine: index for " + pageURL + ": unavailable for now: status 503", later: true},
+		{name: "index rate limited",
+			index:   func(w http.ResponseWriter) { w.WriteHeader(http.StatusTooManyRequests) },
+			wantErr: "wayback machine: index for " + pageURL + ": unavailable for now: status 429", later: true},
+		{name: "copy rate limited",
+			index:   func(w http.ResponseWriter) { _, _ = w.Write([]byte("20251207180745\n")) },
+			copy:    func(w http.ResponseWriter) { w.WriteHeader(http.StatusTooManyRequests) },
+			wantErr: "wayback machine: copy 20251207180745 of " + pageURL + ": unavailable for now: status 429", later: true},
 		{name: "index answers something else",
 			index:   func(w http.ResponseWriter) { _, _ = w.Write([]byte("<html>maintenance</html>")) },
 			wantErr: "unexpected answer"},
+		{name: "corrupt copy encoded with gzip",
+			index: func(w http.ResponseWriter) { _, _ = w.Write([]byte("20251207180745\n")) },
+			copy: func(w http.ResponseWriter) {
+				b := gz(page)
+				b[len(b)-8] ^= 0xff // breaks the checksum
+				w.Header().Set("Content-Encoding", "gzip")
+				_, _ = w.Write(b)
+			},
+			wantErr: "corrupt copy: gzip: invalid checksum"},
 		{name: "copy gone",
 			index:   func(w http.ResponseWriter) { _, _ = w.Write([]byte("20251207180745\n")) },
 			copy:    func(w http.ResponseWriter) { w.WriteHeader(http.StatusNotFound) },
@@ -112,6 +129,7 @@ func TestArchiveRetriever(t *testing.T) {
 				assert.Contains(t, err.Error(), tt.wantErr)
 				assert.Equal(t, tt.noArchive, errors.Is(err, ErrNoArchivedCopy))
 				assert.Equal(t, tt.binary, errors.Is(err, ErrBinaryContent))
+				assert.Equal(t, tt.later, errors.Is(err, ErrArchiveUnavailable))
 				assert.ErrorIs(t, err, ErrArchive, "every archive failure is marked as one")
 				return
 			}
@@ -122,6 +140,51 @@ func TestArchiveRetriever(t *testing.T) {
 			assert.Equal(t, "/web/20251207180745id_/"+pageURL, copyPath, "the raw copy, without the archive's toolbar")
 		})
 	}
+}
+
+func TestArchiveRetrieverNoAnswer(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	base := ts.URL
+	ts.Close() // nothing listens there any more
+
+	_, err := (&ArchiveRetriever{BaseURL: base, Timeout: 5 * time.Second}).Retrieve(context.Background(), "https://example.com/a")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrArchive)
+	assert.ErrorIs(t, err, ErrArchiveUnavailable, "no answer at all may pass")
+}
+
+func TestArchiveRetrieverAnswerStopsPartWay(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cdx/search/cdx" {
+			_, _ = w.Write([]byte("20251207180745\n"))
+			return
+		}
+		w.Header().Set("Content-Length", "100000")
+		_, _ = w.Write([]byte("<html><body><p>the start"))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done() // stalls until the client gives up
+	}))
+	defer ts.Close()
+
+	_, err := (&ArchiveRetriever{BaseURL: ts.URL, Timeout: 300 * time.Millisecond}).Retrieve(context.Background(), "https://example.com/a")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrArchiveUnavailable, "a copy cut short by the timeout may come whole later")
+}
+
+func TestArchiveRetrieverRedirectLoop(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/cdx/search/cdx" {
+			_, _ = w.Write([]byte("20251207180745\n"))
+			return
+		}
+		http.Redirect(w, r, r.URL.Path, http.StatusFound)
+	}))
+	defer ts.Close()
+
+	_, err := (&ArchiveRetriever{BaseURL: ts.URL, Timeout: 5 * time.Second}).Retrieve(context.Background(), "https://example.com/a")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrArchive)
+	assert.NotErrorIs(t, err, ErrArchiveUnavailable, "a redirect loop stays a loop when asked again")
 }
 
 func TestArchiveRule(t *testing.T) {

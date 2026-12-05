@@ -257,7 +257,7 @@ func (s *Server) extractArticle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		rest.SendErrorJSON(w, r, log.Default(), http.StatusBadRequest, err, "can't extract content")
+		rest.SendErrorJSON(w, r, log.Default(), extractErrorStatus(err), err, "can't extract content")
 		return
 	}
 
@@ -297,7 +297,7 @@ func (s *Server) extractArticleEmulateReadability(w http.ResponseWriter, r *http
 		return
 	}
 	if err != nil {
-		rest.SendErrorJSON(w, r, log.Default(), http.StatusBadRequest, err, "can't extract content")
+		rest.SendErrorJSON(w, r, log.Default(), extractErrorStatus(err), err, "can't extract content")
 		return
 	}
 
@@ -520,6 +520,15 @@ func (s *Server) toggleRule(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+}
+
+// extractErrorStatus is the status of the answer to an extraction that failed: 503 when the Wayback Machine was
+// unavailable for now, so a caller knows to ask again later, and 400 for content that can't be extracted
+func extractErrorStatus(err error) int {
+	if errors.Is(err, extractor.ErrArchiveUnavailable) {
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusBadRequest
 }
 
 // sendTargetStatusError answers 424 Failed Dependency with {"error": "<url> returned 404 Not Found", "target_status": 404}
