@@ -2,6 +2,7 @@ package extractor
 
 import (
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
 	"context"
 	"errors"
@@ -24,6 +25,10 @@ var ErrArchive = errors.New("wayback machine")
 // ErrNoArchivedCopy is returned, wrapped, by ArchiveRetriever when the Wayback Machine holds no copy of the page
 // that answered 200
 var ErrNoArchivedCopy = errors.New("no archived copy")
+
+// ErrArchiveUnavailable is returned, wrapped, by ArchiveRetriever when the Wayback Machine did not serve the request
+// for now: it limited the rate (429), failed on its side (5xx) or did not answer. asking again later may succeed
+var ErrArchiveUnavailable = errors.New("unavailable for now")
 
 const archiveDefaultBaseURL = "https://web.archive.org"
 
@@ -110,7 +115,7 @@ func withoutTracking(pageURL string) string {
 	}
 	var kept []string
 	removed := false
-	for _, pair := range strings.Split(query, "&") {
+	for pair := range strings.SplitSeq(query, "&") {
 		key, _, _ := strings.Cut(pair, "=")
 		name, err := url.QueryUnescape(key)
 		if name = strings.ToLower(name); err == nil && (trackingParams[name] || strings.HasPrefix(name, "utm_")) {
@@ -133,7 +138,8 @@ func withoutTracking(pageURL string) string {
 }
 
 // get fetches u and returns its body, decompressed when the archive serves the stored gzip bytes as they are.
-// an answer other than 200 is an error naming its status, and an image, PDF or application/octet-stream answer
+// an answer other than 200 is an error naming its status, wrapping ErrArchiveUnavailable for 429 and 5xx as for
+// no answer or an answer that stops part way, and an image, PDF or application/octet-stream answer
 // is an error wrapping ErrBinaryContent, before its body is read
 func (a *ArchiveRetriever) get(ctx context.Context, u string) ([]byte, http.Header, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, http.NoBody)
@@ -143,13 +149,20 @@ func (a *ArchiveRetriever) get(ctx context.Context, u string) ([]byte, http.Head
 	req.Header.Set("User-Agent", userAgent)
 	resp, err := a.httpClient().Do(req)
 	if err != nil {
-		return nil, nil, err
+		if resp != nil { // the redirect policy stopped a chain of redirects, which asking again repeats
+			_ = resp.Body.Close()
+			return nil, nil, err
+		}
+		return nil, nil, fmt.Errorf("%w: %w", ErrArchiveUnavailable, err)
 	}
 	defer func() {
 		if closeErr := resp.Body.Close(); closeErr != nil {
 			log.Printf("[WARN] failed to close wayback response body, error=%v", closeErr)
 		}
 	}()
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
+		return nil, nil, fmt.Errorf("%w: status %d", ErrArchiveUnavailable, resp.StatusCode)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, nil, fmt.Errorf("status %d", resp.StatusCode)
 	}
@@ -158,7 +171,11 @@ func (a *ArchiveRetriever) get(ctx context.Context, u string) ([]byte, http.Head
 	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, nil, err
+		if corruptGzip(err) { // the copy itself is broken, which asking again repeats
+			return nil, nil, fmt.Errorf("corrupt copy: %w", err)
+		}
+		// the answer stopped part way, as when the client's timeout passes while it is read
+		return nil, nil, fmt.Errorf("%w: %w", ErrArchiveUnavailable, err)
 	}
 	if bytes.HasPrefix(body, []byte{0x1f, 0x8b}) {
 		zr, zerr := gzip.NewReader(bytes.NewReader(body))
@@ -166,10 +183,16 @@ func (a *ArchiveRetriever) get(ctx context.Context, u string) ([]byte, http.Head
 			return nil, nil, fmt.Errorf("gzip: %w", zerr)
 		}
 		if body, err = io.ReadAll(zr); err != nil {
-			return nil, nil, fmt.Errorf("gzip: %w", err)
+			return nil, nil, fmt.Errorf("corrupt copy: %w", err)
 		}
 	}
 	return body, resp.Header, nil
+}
+
+// corruptGzip reports whether err is the transport's decoding of a gzip-encoded answer failing on broken data
+func corruptGzip(err error) bool {
+	var corrupt flate.CorruptInputError
+	return errors.Is(err, gzip.ErrChecksum) || errors.Is(err, gzip.ErrHeader) || errors.As(err, &corrupt)
 }
 
 // prefixMediaURL puts prefix in front of an http or https address, such as a picture's, and leaves anything else,

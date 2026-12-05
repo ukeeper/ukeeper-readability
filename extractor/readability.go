@@ -129,8 +129,7 @@ func (f *UReadability) retrieveFallback(ctx context.Context, reqURL string, refu
 	if err == nil {
 		return result, nil
 	}
-	var statusErr *TargetStatusError
-	if errors.As(err, &statusErr) {
+	if _, ok := errors.AsType[*TargetStatusError](err); ok {
 		return nil, err
 	}
 	log.Printf("[WARN] cloudflare fallback for %s failed, error=%v", reqURL, err)

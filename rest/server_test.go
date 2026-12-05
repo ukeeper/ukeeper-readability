@@ -633,6 +633,45 @@ func TestServer_PreviewUsesSubmittedArchiveFlag(t *testing.T) {
 	assert.Contains(t, string(b), "Archived article text.", "the page is fetched directly")
 }
 
+func TestServer_ExtractArchiveUnavailable(t *testing.T) {
+	ts, srv := startupT(t)
+	defer ts.Close()
+	srv.Readability.Archive = retrieverFunc(func(_ context.Context, reqURL string) (*extractor.RetrieveResult, error) {
+		if strings.HasSuffix(reqURL, "/busy") {
+			return nil, fmt.Errorf("%w: copy 20251207180745 of %s: %w: status 429", extractor.ErrArchive, reqURL,
+				extractor.ErrArchiveUnavailable)
+		}
+		return nil, fmt.Errorf("%w: %w of %s", extractor.ErrArchive, extractor.ErrNoArchivedCopy, reqURL)
+	})
+	_, err := srv.Readability.Rules.Save(context.Background(), datastore.Rule{Domain: "example.com", UseArchive: true, Enabled: true})
+	require.NoError(t, err)
+
+	tests := []struct {
+		path string
+		want int
+	}{
+		{path: "/busy", want: http.StatusServiceUnavailable}, // asking again later may succeed
+		{path: "/missing", want: http.StatusBadRequest},      // asking again won't help
+	}
+	for _, tt := range tests {
+		t.Run("extract "+tt.path, func(t *testing.T) {
+			resp, err := post(t, ts.URL+"/api/extract", fmt.Sprintf(`{"url": %q}`, "https://example.com"+tt.path))
+			require.NoError(t, err)
+			b, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			assert.Equal(t, tt.want, resp.StatusCode, string(b))
+			assert.Contains(t, string(b), "can't extract content")
+		})
+		t.Run("parser "+tt.path, func(t *testing.T) {
+			resp, err := http.Get(ts.URL + "/api/content/v1/parser?url=" + url.QueryEscape("https://example.com"+tt.path))
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			assert.Equal(t, tt.want, resp.StatusCode)
+		})
+	}
+}
+
 func TestServer_RuleUnhappyFlow(t *testing.T) {
 	ts, _ := startupT(t)
 	defer ts.Close()

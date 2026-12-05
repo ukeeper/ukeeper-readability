@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"maps"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -536,10 +537,5 @@ func isNote(s, target *goquery.Selection) bool {
 
 // namesNote reports whether the class, id, role or epub:type of s names a note
 func namesNote(s *goquery.Selection) bool {
-	for _, name := range []string{s.AttrOr(attrClass, ""), s.AttrOr("id", ""), s.AttrOr("role", ""), s.AttrOr("epub:type", "")} {
-		if reNoteName.MatchString(name) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc([]string{s.AttrOr(attrClass, ""), s.AttrOr("id", ""), s.AttrOr("role", ""), s.AttrOr("epub:type", "")}, reNoteName.MatchString)
 }

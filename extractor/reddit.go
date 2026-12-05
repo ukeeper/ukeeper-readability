@@ -284,7 +284,7 @@ func redditFragment(s *goquery.Selection) string {
 // attributes are page layout, not text
 var keptRedditAttrs = func() map[string]bool {
 	m := map[string]bool{}
-	for _, a := range strings.Fields("href src alt title colspan rowspan start reversed") {
+	for a := range strings.FieldsSeq("href src alt title colspan rowspan start reversed") {
 		m[a] = true
 	}
 	return m

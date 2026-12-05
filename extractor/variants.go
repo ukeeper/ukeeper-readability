@@ -273,7 +273,7 @@ func chartPair(a, b *goquery.Selection) mediaPair {
 		!slices.Equal(linkTargets(a), linkTargets(b)) {
 		return mediaPair{}
 	}
-	for _, class := range strings.Fields(a.AttrOr("class", "")) {
+	for class := range strings.FieldsSeq(a.AttrOr("class", "")) {
 		if prefix, ok := variantPrefix(class, "wide"); ok && b.HasClass(prefix+"narrow") {
 			return mediaPair{b, a}
 		}
@@ -401,7 +401,7 @@ func quotePanelPairs(root *goquery.Selection) []mediaPair {
 			continue
 		}
 		matched := false
-		for _, class := range strings.Fields(wide.AttrOr("class", "")) {
+		for class := range strings.FieldsSeq(wide.AttrOr("class", "")) {
 			if prefix, ok := strings.CutSuffix(class, ":block"); ok && narrow.HasClass(prefix+":hidden") {
 				matched = true
 				break
