@@ -1,6 +1,6 @@
-# CLAUDE.md
+# AGENTS.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This file provides guidance to coding agents working with code in this repository.
 
 ## Project
 
@@ -40,12 +40,27 @@ web/           → Go HTML templates (HTMX v2), static assets
 **Key interfaces:**
 - `extractor.Rules` (defined consumer-side in `extractor/readability.go`), implemented by `datastore.RulesDAO`. Mock generated with `//go:generate moq` in extractor package.
 - `extractor.Retriever` (defined in `extractor/retriever.go`) — abstracts URL content fetching. Two implementations: `HTTPRetriever` (default, standard HTTP GET with Safari user-agent) and `CloudflareRetriever` (Cloudflare Browser Rendering API for JS-rendered pages). When `UReadability.Retriever` is nil, defaults to `HTTPRetriever`.
-- Reddit (`extractor/reddit.go`): `routesToCF` sends every Reddit URL through `CFRetriever` when it is set, whatever the rules say; `fetch` moves old.reddit.com and other Reddit hosts to www.reddit.com (`redditPageURL`), and `extractWithRules` turns the rendered shreddit page into an `<article>` with the post and its nested comments (`redditArticle`), unless a rule with a selector applies. A rule with `UseCloudflare` and an empty selector only routes its domain through Cloudflare; a redd.it short link with no final URL from Cloudflare takes the post's permalink as the response URL (`isRedditShortLink`).
-- `extractor.ArchiveRetriever` (`extractor/archive.go`): newest Wayback Machine copy that answered 200 (CDX index, then the raw `id_` copy); every error wraps `ErrArchive`. Its `RetrieveResult.MediaPrefix` (the `im_` copies) is applied by `parse` after `extractPics` (`prefixMedia`), so the page is never rewritten before charset decoding. `pickRetriever` uses it for a rule with `UseArchive`, ahead of every Cloudflare setting; `UReadability.Archive` overrides it in tests.
-- `extractor.SuggestRule` (`extractor/improve.go`) backs `POST /api/content-parsed-wrong`: the model suggests a selector from a page outline (`extractor/outline.go`), the selector is checked against the page, and it is stored as a disabled rule when the domain has none. It never runs during normal extraction.
+- Fetch plan (`plan` in `extractor/readability.go`): decided once per extraction from the request URL, the rule and the routing settings: the address to fetch (a site's `fetchURL`, unless a rule with a selector applies or a `browser` site has no `CFRetriever`), the retriever (the Wayback Machine for a rule with `UseArchive`, ahead of everything; else `CFRetriever` when it is set and `CFRouteAll`, the rule's `UseCloudflare` or a `browser` site asks; else the default), and whether a 403 or 429 is retried through Cloudflare (`CFFallback`, default retriever only). `TestPlan` holds the table.
+- Site handlers (`extractor/site.go`): a `site` has `name`, `owns` (host), `match` (page), `fetchURL`, `browser` and `article`; `var sites = []site{reddit{}, hackerNews{}}`. `siteArticle` (site by the final URL, else the request URL) turns the page into an `<article>` read with `siteArticleRule`; a rule with a selector reads the page itself while its selector finds an article, and the site's code takes over when it does not; a page `article` cannot read goes to readeck with a warning. Discussions render through the shared `renderComments` (head in bold, replies nested in blockquotes, at most `maxCommentDepth` = 8 deep; deeper replies follow at that depth); `cleanFragment` cleans a post or comment text. Each site's pages under `extractor/testdata/sites/<name>/<case>.html` have the expected article in `<case>.golden.html` (`TestSiteGolden`; rewrite with `go test ./extractor -run TestSiteGolden -update` and read the diff). Fixtures keep the site's real markup with invented text, since the repository is public.
+- Reddit (`extractor/reddit.go`, `browser`): every Reddit URL goes through `CFRetriever` when it is set; old.reddit.com and other Reddit hosts move to www.reddit.com (`redditPageURL`), and the rendered shreddit page becomes the post and its nested comments (`redditArticle`). A rule with `UseCloudflare` and an empty selector only routes its domain through Cloudflare; a redd.it short link with no final URL from Cloudflare takes the post's permalink as the response URL (`isRedditShortLink`).
+- Hacker News (`extractor/hackernews.go`): item pages are read from the page itself, not the Algolia API, since only the page gives the ranked comment order; comment depth comes from the `indent` attribute (`nestComments`), a deleted, flagged or dead comment keeps only its replies (HN may still give its text, collapsed), a poll lists its options with their points, a comment's own page links the story it is on, and a thread's later pages are a "More comments" link.
+- `extractor.ArchiveRetriever` (`extractor/archive.go`): newest Wayback Machine copy that answered 200 (CDX index, then the raw `id_` copy); every error wraps `ErrArchive`. Its `RetrieveResult.MediaPrefix` (the `im_` copies) is applied by `parse` after `extractPics` (`prefixMedia`), so the page is never rewritten before charset decoding. `plan` uses it for a rule with `UseArchive`, ahead of every Cloudflare setting; `UReadability.Archive` overrides it in tests.
+- `extractor.SuggestRule` (`extractor/improve.go`) backs `POST /api/content-parsed-wrong`: the model suggests a selector from a page outline (`extractor/outline.go`), the selector is checked against the page, and it is stored as a disabled rule when the domain has none. It never runs during normal extraction, and it refuses any host a site handler owns (`siteOwning`), before and after the fetch, since a selector rule there would replace the site's code on every page.
 - `extractor.OpenAIClient` and `extractor.Summaries` (defined in `extractor/summary.go`): the go-openai client and the summary cache (`datastore.SummariesDAO`, TTL index on `expires_at`). `UReadability.OpenAI` is set only when `--openai.api-key` is given; nil means OpenAI features (summaries, `SuggestRule`) are off. Mocks in `extractor/mocks/`; moq cannot read Go 1.27 export data, so regenerate them with a newer moq or edit by hand.
 
 Optional OpenAI flags, all in the `--openai.*` group: `api-key` / `OPENAI_API_KEY` (enables summaries and selector suggestions), `model` / `OPENAI_MODEL` (default `gpt-6-luna`), `summary-prompt`, `max-content-length` (characters, default 10000).
+
+## Where a site fix goes
+
+| the problem | the fix |
+|---|---|
+| the article is in another container, or the page holds clutter around it | a rule: `content` selector and `excludes` (data in MongoDB, edited in the web UI) |
+| the site refuses the fetch, or needs a browser | a rule flag: `use_cloudflare` or `use_archive` |
+| the page has to be rebuilt to be read, as a discussion of nested comments | a site handler in `extractor/` behind `site`, with a case under `testdata/sites/<name>/` |
+| one platform across many domains, recognised by its markup (Substack, a CMS) | a readeck preparation pass in `extractor/readability.go`, keyed on markup |
+| what a Kindle or an EPUB cannot take (layout tables, invalid links, long titles) | a pass in ukeeper-worker's converter, never here |
+
+`Response.Parser` (`parser` in the JSON) says what read an article: `site:<name>`, `rule`, `readeck`, `readeck-hidden` or `media-only`, so a book that came out wrong shows which path to fix.
 
 ## Content Extraction Flow
 
