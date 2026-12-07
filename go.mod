@@ -2,6 +2,10 @@ module github.com/ukeeper/ukeeper-readability
 
 go 1.26.0
 
+// keep listeners on plain TCP: Go enables Multipath TCP on Linux listen sockets by default since 1.24,
+// and the demonstrated CVE-2026-98432 exploit goes through MPTCP; GODEBUG=multipathtcp=2 at run time restores it
+godebug multipathtcp=0
+
 require (
 	codeberg.org/readeck/go-readability/v2 v2.1.3
 	github.com/PuerkitoBio/goquery v1.14.0
