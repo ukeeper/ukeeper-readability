@@ -323,12 +323,12 @@ func (s *Server) extractArticleEmulateReadability(w http.ResponseWriter, r *http
 	summary, _ := strconv.ParseBool(r.URL.Query().Get("summary"))
 	if summary {
 		if s.Readability.OpenAI == nil {
-			rest.SendErrorJSON(w, r, log.Default(), http.StatusBadRequest, nil, "OpenAI key is not set")
+			rest.SendErrorJSON(w, hideToken(r), log.Default(), http.StatusBadRequest, nil, "OpenAI key is not set")
 			return
 		}
 		// summaries cost money per call, so they are never served without a token
 		if s.Token == "" {
-			rest.SendErrorJSON(w, r, log.Default(), http.StatusBadRequest, nil,
+			rest.SendErrorJSON(w, hideToken(r), log.Default(), http.StatusBadRequest, nil,
 				"summary generation requires token, but token is not set for the server")
 			return
 		}
@@ -336,7 +336,7 @@ func (s *Server) extractArticleEmulateReadability(w http.ResponseWriter, r *http
 
 	extractURL := r.URL.Query().Get("url")
 	if extractURL == "" {
-		rest.SendErrorJSON(w, r, log.Default(), http.StatusExpectationFailed, nil, "no url passed")
+		rest.SendErrorJSON(w, hideToken(r), log.Default(), http.StatusExpectationFailed, nil, "no url passed")
 		return
 	}
 
@@ -345,7 +345,7 @@ func (s *Server) extractArticleEmulateReadability(w http.ResponseWriter, r *http
 		return
 	}
 	if err != nil {
-		rest.SendErrorJSON(w, r, log.Default(), extractErrorStatus(err), err, "can't extract content")
+		rest.SendErrorJSON(w, hideToken(r), log.Default(), extractErrorStatus(err), err, "can't extract content")
 		return
 	}
 
@@ -353,7 +353,7 @@ func (s *Server) extractArticleEmulateReadability(w http.ResponseWriter, r *http
 		ctx, cancel := context.WithDeadline(r.Context(), start.Add(openAIBudget))
 		defer cancel()
 		if res.Summary, err = s.Readability.GenerateSummary(ctx, res.Content); err != nil {
-			rest.SendErrorJSON(w, r, log.Default(), http.StatusInternalServerError, err, "can't generate summary")
+			rest.SendErrorJSON(w, hideToken(r), log.Default(), http.StatusInternalServerError, err, "can't generate summary")
 			return
 		}
 	}
@@ -627,14 +627,34 @@ func getBid(id string) bson.ObjectID {
 func (s *Server) checkToken(w http.ResponseWriter, r *http.Request) bool {
 	token := r.URL.Query().Get("token")
 	if s.Token != "" && token == "" {
-		rest.SendErrorJSON(w, r, log.Default(), http.StatusExpectationFailed, nil, "no token passed")
+		rest.SendErrorJSON(w, hideToken(r), log.Default(), http.StatusExpectationFailed, nil, "no token passed")
 		return false
 	}
 	if s.Token != "" && subtle.ConstantTimeCompare([]byte(s.Token), []byte(token)) == 0 {
-		rest.SendErrorJSON(w, r, log.Default(), http.StatusUnauthorized, nil, "wrong token passed")
+		rest.SendErrorJSON(w, hideToken(r), log.Default(), http.StatusUnauthorized, nil, "wrong token passed")
 		return false
 	}
 	return true
+}
+
+// hideToken returns a copy of r for rest.SendErrorJSON, which logs the request URL whole, with the value of its
+// token query parameter masked, the key matched in any case, as the request logger masks it. a pair of the query
+// that does not parse, such as one ending in a semicolon, is left out, since it may hold a token the parser missed
+func hideToken(r *http.Request) *http.Request {
+	if r.URL.RawQuery == "" {
+		return r
+	}
+	q := r.URL.Query() // the pairs that parse
+	for key, values := range q {
+		if strings.EqualFold(key, "token") {
+			for i := range values {
+				values[i] = "********"
+			}
+		}
+	}
+	masked := r.Clone(r.Context())
+	masked.URL.RawQuery = q.Encode()
+	return masked
 }
 
 // basicAuth returns a piece of middleware that will allow access only

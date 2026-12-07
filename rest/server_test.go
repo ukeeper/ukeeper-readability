@@ -422,6 +422,48 @@ func TestServer_TargetStatus(t *testing.T) {
 		assert.NotContains(t, buf.String(), "secret-token-value")
 	})
 
+	t.Run("token is not logged with an error answer", func(t *testing.T) {
+		busy := retrieverFunc(func(context.Context, string) (*extractor.RetrieveResult, error) {
+			return nil, fmt.Errorf("cloudflare: %w: status 502", extractor.ErrUnavailable)
+		})
+		tests := []struct {
+			name   string
+			query  string // the token part of the query
+			secret string // the token, which must not be logged
+			want   int
+			masked string // what the log shows in its place, empty when the pair is left out
+		}{
+			{name: "extraction failed", query: "token=secret-token-value", secret: "secret-token-value",
+				want: http.StatusServiceUnavailable, masked: "token=********"},
+			{name: "wrong token", query: "token=secret-token-valuX", secret: "secret-token-valuX",
+				want: http.StatusUnauthorized, masked: "token=********"},
+			{name: "key in capitals", query: "Token=secret-token-value", secret: "secret-token-value",
+				want: http.StatusExpectationFailed, masked: "Token=********"},
+			{name: "pair ending in a semicolon", query: "token=secret-token-value;", secret: "secret-token-value",
+				want: http.StatusExpectationFailed},
+			{name: "broken escape", query: "token=secret-token-value%", secret: "secret-token-value",
+				want: http.StatusExpectationFailed},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				var buf safeBuffer
+				lgr.Setup(lgr.Out(&buf), lgr.Err(&buf), lgr.Debug)
+				defer lgr.Setup()
+				srv := Server{Token: "secret-token-value", Readability: extractor.UReadability{TimeOut: 5 * time.Second,
+					SnippetSize: 300, Retriever: busy}}
+				rr := httptest.NewRecorder()
+				srv.extractArticleEmulateReadability(rr, httptest.NewRequest("GET",
+					"/api/content/v1/parser?"+tt.query+"&url="+url.QueryEscape(target.URL+"/page"), http.NoBody))
+				require.Equal(t, tt.want, rr.Code, rr.Body.String())
+				assert.Contains(t, buf.String(), "/api/content/v1/parser?", "the error answer is logged")
+				if tt.masked != "" {
+					assert.Contains(t, buf.String(), tt.masked, "the token is masked")
+				}
+				assert.NotContains(t, buf.String(), tt.secret)
+			})
+		}
+	})
+
 	t.Run("content-parsed-wrong does not ask for or store a rule", func(t *testing.T) {
 		ts, srv := startupT(t)
 		defer ts.Close()
@@ -1683,4 +1725,16 @@ func TestServer_ExtractHTML(t *testing.T) {
 			assert.Equal(t, tt.code, resp.StatusCode, string(b))
 		})
 	}
+}
+
+func TestHideToken(t *testing.T) {
+	r := httptest.NewRequest("GET", "/api/content/v1/parser?token=secret&url=https%3A%2F%2Fexample.com", http.NoBody)
+	masked := hideToken(r)
+	assert.Equal(t, "********", masked.URL.Query().Get("token"))
+	assert.Equal(t, "https://example.com", masked.URL.Query().Get("url"))
+	assert.Equal(t, "token=secret&url=https%3A%2F%2Fexample.com", r.URL.RawQuery, "the request itself keeps its token")
+	assert.Equal(t, "secret", r.URL.Query().Get("token"))
+
+	plain := httptest.NewRequest("GET", "/api/content/v1/parser", http.NoBody)
+	assert.Same(t, plain, hideToken(plain), "a request without a query is passed on as it is")
 }
