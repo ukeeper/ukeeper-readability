@@ -639,7 +639,7 @@ func TestServer_ExtractArchiveUnavailable(t *testing.T) {
 	srv.Readability.Archive = retrieverFunc(func(_ context.Context, reqURL string) (*extractor.RetrieveResult, error) {
 		if strings.HasSuffix(reqURL, "/busy") {
 			return nil, fmt.Errorf("%w: copy 20251207180745 of %s: %w: status 429", extractor.ErrArchive, reqURL,
-				extractor.ErrArchiveUnavailable)
+				extractor.ErrUnavailable)
 		}
 		return nil, fmt.Errorf("%w: %w of %s", extractor.ErrArchive, extractor.ErrNoArchivedCopy, reqURL)
 	})
@@ -652,6 +652,60 @@ func TestServer_ExtractArchiveUnavailable(t *testing.T) {
 	}{
 		{path: "/busy", want: http.StatusServiceUnavailable}, // asking again later may succeed
 		{path: "/missing", want: http.StatusBadRequest},      // asking again won't help
+	}
+	for _, tt := range tests {
+		t.Run("extract "+tt.path, func(t *testing.T) {
+			resp, err := post(t, ts.URL+"/api/extract", fmt.Sprintf(`{"url": %q}`, "https://example.com"+tt.path))
+			require.NoError(t, err)
+			b, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			assert.Equal(t, tt.want, resp.StatusCode, string(b))
+			assert.Contains(t, string(b), "can't extract content")
+		})
+		t.Run("parser "+tt.path, func(t *testing.T) {
+			resp, err := http.Get(ts.URL + "/api/content/v1/parser?url=" + url.QueryEscape("https://example.com"+tt.path))
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			assert.Equal(t, tt.want, resp.StatusCode)
+		})
+	}
+}
+
+func TestServer_ExtractCloudflareUnavailable(t *testing.T) {
+	ts, srv := startupT(t)
+	defer ts.Close()
+	cf := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			URL string `json:"url"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch {
+		case strings.HasSuffix(req.URL, "/busy"):
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"success":false,"errors":[{"code":2001,"message":"Rate limit exceeded"}]}`))
+		case strings.HasSuffix(req.URL, "/down"):
+			w.WriteHeader(http.StatusBadGateway)
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"success":false,"errors":[{"code":10000,"message":"Authentication error"}]}`))
+		}
+	}))
+	defer cf.Close()
+	srv.Readability.CFRetriever = &extractor.CloudflareRetriever{AccountID: "test-account", APIToken: "test-token",
+		BaseURL: cf.URL, Timeout: 5 * time.Second, MaxRetries: 1, RetryDelay: time.Millisecond}
+	srv.Readability.CFRouteAll = true
+
+	tests := []struct {
+		path string
+		want int
+	}{
+		{path: "/busy", want: http.StatusServiceUnavailable}, // Cloudflare limited the rate: asking again later may succeed
+		{path: "/down", want: http.StatusServiceUnavailable}, // Cloudflare failed on its side
+		{path: "/refused", want: http.StatusBadRequest},      // Cloudflare refused the request: asking again won't help
 	}
 	for _, tt := range tests {
 		t.Run("extract "+tt.path, func(t *testing.T) {

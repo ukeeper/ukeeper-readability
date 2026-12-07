@@ -570,10 +570,11 @@ func (s *Server) toggleRule(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// extractErrorStatus is the status of the answer to an extraction that failed: 503 when the Wayback Machine was
-// unavailable for now, so a caller knows to ask again later, and 400 for content that can't be extracted
+// extractErrorStatus is the status of the answer to an extraction that failed: 503 when the Wayback Machine or
+// Cloudflare Browser Rendering was unavailable for now, so a caller knows to ask again later, and 400 for content
+// that can't be extracted
 func extractErrorStatus(err error) int {
-	if errors.Is(err, extractor.ErrArchiveUnavailable) {
+	if errors.Is(err, extractor.ErrUnavailable) {
 		return http.StatusServiceUnavailable
 	}
 	return http.StatusBadRequest

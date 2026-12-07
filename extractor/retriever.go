@@ -35,6 +35,11 @@ type RetrieveResult struct {
 	MediaPrefix string
 }
 
+// ErrUnavailable is wrapped by an error of a retriever whose service did not serve the request for now: the
+// Wayback Machine or Cloudflare Browser Rendering limited the rate (429), failed on its side (5xx) or did not answer.
+// asking again later may succeed
+var ErrUnavailable = errors.New("unavailable for now")
+
 // TargetStatusError is returned by a Retriever when the target page answers with a 4xx or 5xx status,
 // so a dead or broken page is reported instead of being extracted as an article
 type TargetStatusError struct {
@@ -158,9 +163,9 @@ const (
 	CFDefaultMaxRetries = 2
 )
 
-// errCFRateLimited is returned by the single-attempt inner retrieve when the CF API signals rate limiting;
-// the outer Retrieve uses it to decide whether to back off and retry.
-var errCFRateLimited = errors.New("cloudflare rate limited")
+// errCFRateLimited is wrapped, with ErrUnavailable, by the error of the single-attempt inner retrieve when the
+// CF API signals rate limiting; the outer Retrieve uses it to decide whether to back off and retry.
+var errCFRateLimited = errors.New("rate limited")
 
 // errCFNavigated is returned by the single-attempt inner retrieve when the page navigated while Cloudflare's
 // browser was rendering it (status 422, "execution context was destroyed"), as pages that redirect or rewrite
@@ -169,7 +174,8 @@ var errCFNavigated = errors.New("page navigated during rendering")
 
 // CloudflareRetriever fetches pages using Cloudflare Browser Rendering API.
 // it sends a POST to the /content endpoint which returns fully rendered HTML after JS execution.
-// on HTTP 429 it retries with backoff (respecting Retry-After) up to MaxRetries times.
+// on HTTP 429 it retries with backoff (respecting Retry-After) up to MaxRetries times. an error wraps
+// ErrUnavailable when Cloudflare limited the rate on the last attempt, failed on its side (5xx) or did not answer.
 type CloudflareRetriever struct {
 	AccountID  string
 	APIToken   string
@@ -255,8 +261,9 @@ func (c *CloudflareRetriever) Retrieve(ctx context.Context, reqURL string) (*Ret
 	return nil, lastErr
 }
 
-// doRetrieve performs a single Browser Rendering request. on 429 it returns errCFRateLimited
-// (possibly wrapped) and the parsed Retry-After duration (0 if absent or unparseable).
+// doRetrieve performs a single Browser Rendering request. on 429 it returns an error wrapping ErrUnavailable and
+// errCFRateLimited, and the parsed Retry-After duration (0 if absent or unparseable); a 5xx, no answer or an answer
+// that stops part way wraps ErrUnavailable, unless the caller's context ended
 func (c *CloudflareRetriever) doRetrieve(ctx context.Context, reqURL string) (*RetrieveResult, time.Duration, error) {
 	baseURL := c.BaseURL
 	if baseURL == "" {
@@ -287,7 +294,7 @@ func (c *CloudflareRetriever) doRetrieve(ctx context.Context, reqURL string) (*R
 	resp, err := c.httpClient().Do(httpReq)
 	if err != nil {
 		log.Printf("[WARN] cloudflare request failed for %s, error=%v", reqURL, err)
-		return nil, 0, err
+		return nil, 0, cfUnavailable(ctx, err)
 	}
 	defer func() {
 		if closeErr := resp.Body.Close(); closeErr != nil {
@@ -298,22 +305,15 @@ func (c *CloudflareRetriever) doRetrieve(ctx context.Context, reqURL string) (*R
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		log.Printf("[WARN] failed to read cf response for %s, error=%v", reqURL, err)
-		return nil, 0, err
+		return nil, 0, cfUnavailable(ctx, err)
 	}
 
 	if resp.StatusCode == http.StatusTooManyRequests {
 		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
-		return nil, retryAfter, fmt.Errorf("%w: status 429", errCFRateLimited)
-	}
-	if resp.StatusCode == http.StatusUnprocessableEntity && bytes.Contains(bytes.ToLower(body), []byte("execution context was destroyed")) {
-		return nil, 0, fmt.Errorf("cloudflare: %w", errCFNavigated)
+		return nil, retryAfter, fmt.Errorf("cloudflare: %w: %w: status 429", ErrUnavailable, errCFRateLimited)
 	}
 	if resp.StatusCode != http.StatusOK {
-		bodySnippet := body
-		if len(bodySnippet) > 512 {
-			bodySnippet = bodySnippet[:512]
-		}
-		return nil, 0, fmt.Errorf("cloudflare API error: status %d, body: %s", resp.StatusCode, string(bodySnippet))
+		return nil, 0, cfStatusError(resp.StatusCode, body)
 	}
 
 	finalURL := reqURL
@@ -355,6 +355,32 @@ func (c *CloudflareRetriever) doRetrieve(ctx context.Context, reqURL string) (*R
 		URL:    finalURL,
 		Header: header,
 	}, 0, nil
+}
+
+// cfStatusError is the error of a Cloudflare answer with status code other than 200 and 429: errCFNavigated when
+// the page navigated while it was rendered, ErrUnavailable for a 5xx, and an API error naming the status otherwise
+func cfStatusError(code int, body []byte) error {
+	if code == http.StatusUnprocessableEntity && bytes.Contains(bytes.ToLower(body), []byte("execution context was destroyed")) {
+		return fmt.Errorf("cloudflare: %w", errCFNavigated)
+	}
+	if len(body) > 512 {
+		body = body[:512]
+	}
+	if code >= http.StatusInternalServerError {
+		return fmt.Errorf("cloudflare: %w: status %d, body: %s", ErrUnavailable, code, string(body))
+	}
+	return fmt.Errorf("cloudflare API error: status %d, body: %s", code, string(body))
+}
+
+// cfUnavailable marks err, a request to Cloudflare that got no answer or one cut short, as ErrUnavailable, so the
+// caller asks again later; when the caller's own context ended, err is returned as it is, since nobody waits for it.
+// a page that never settles within Timeout also ends here, since Cloudflare's own navigation timeout is as long;
+// asking again costs a caller with capped retries a few more renders, while a refusal would end on a busy Cloudflare
+func cfUnavailable(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return err
+	}
+	return fmt.Errorf("cloudflare: %w: %w", ErrUnavailable, err)
 }
 
 // parseRetryAfter parses an HTTP Retry-After header value as either delta-seconds

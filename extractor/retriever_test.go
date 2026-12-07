@@ -650,6 +650,73 @@ func TestCloudflareRetriever_RateLimitRetriesDisabled(t *testing.T) {
 	}
 }
 
+func TestCloudflareRetriever_Unavailable(t *testing.T) {
+	answer := func(code int, body string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(code)
+			_, _ = w.Write([]byte(body))
+		}
+	}
+	tests := []struct {
+		name            string
+		handler         http.HandlerFunc
+		hang            bool          // Cloudflare does not answer until the case ends
+		callerTimeout   time.Duration // deadline of the caller's context, none when zero
+		wantUnavailable bool          // asking again later may succeed
+		wantTarget      int           // status of the TargetStatusError, 0 for none
+	}{
+		{name: "rate limited on every attempt", handler: answer(http.StatusTooManyRequests,
+			`{"success":false,"errors":[{"code":2001,"message":"Rate limit exceeded"}]}`), wantUnavailable: true},
+		{name: "internal error", handler: answer(http.StatusInternalServerError, `{"success":false}`), wantUnavailable: true},
+		{name: "bad gateway", handler: answer(http.StatusBadGateway, `bad gateway`), wantUnavailable: true},
+		{name: "no answer in time", hang: true, wantUnavailable: true},
+		{name: "answer cut short", handler: func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "100")
+			_, _ = w.Write([]byte(`{"success":`))
+		}, wantUnavailable: true},
+		{name: "caller gone while waiting", callerTimeout: 50 * time.Millisecond, hang: true},
+		{name: "token refused", handler: answer(http.StatusUnauthorized, `{"success":false}`)},
+		{name: "bad request", handler: answer(http.StatusBadRequest, `{"success":false}`)},
+		{name: "page Cloudflare could not render", handler: answer(http.StatusUnprocessableEntity,
+			`{"success":false,"errors":[{"code":6000,"message":"net::ERR_NAME_NOT_RESOLVED"}]}`)},
+		{name: "rendered page answered 404", handler: answer(http.StatusOK,
+			`{"success":true,"result":"<html><body>gone</body></html>","meta":{"status":404}}`), wantTarget: 404},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler, release := tt.handler, make(chan struct{})
+			if tt.hang {
+				handler = func(http.ResponseWriter, *http.Request) { <-release }
+			}
+			ts := httptest.NewServer(handler)
+			defer ts.Close()
+			defer close(release) // before ts.Close, which waits for the handler
+			retriever := &CloudflareRetriever{AccountID: "test-account", APIToken: "test-token", BaseURL: ts.URL,
+				Timeout: 200 * time.Millisecond, MaxRetries: 1, RetryDelay: time.Millisecond}
+			if tt.callerTimeout > 0 {
+				retriever.Timeout = 5 * time.Second
+			}
+			ctx := context.Background()
+			if tt.callerTimeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tt.callerTimeout)
+				defer cancel()
+			}
+
+			_, err := retriever.Retrieve(ctx, "https://example.com")
+			require.Error(t, err)
+			assert.Equal(t, tt.wantUnavailable, errors.Is(err, ErrUnavailable), "unavailable for now: %v", err)
+			var statusErr *TargetStatusError
+			if tt.wantTarget == 0 {
+				assert.NotErrorAs(t, err, &statusErr)
+				return
+			}
+			require.ErrorAs(t, err, &statusErr)
+			assert.Equal(t, tt.wantTarget, statusErr.Code)
+		})
+	}
+}
+
 func TestParseRetryAfter(t *testing.T) {
 	tests := []struct {
 		name  string
