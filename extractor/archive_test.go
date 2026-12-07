@@ -129,7 +129,7 @@ func TestArchiveRetriever(t *testing.T) {
 				assert.Contains(t, err.Error(), tt.wantErr)
 				assert.Equal(t, tt.noArchive, errors.Is(err, ErrNoArchivedCopy))
 				assert.Equal(t, tt.binary, errors.Is(err, ErrBinaryContent))
-				assert.Equal(t, tt.later, errors.Is(err, ErrArchiveUnavailable))
+				assert.Equal(t, tt.later, errors.Is(err, ErrUnavailable))
 				assert.ErrorIs(t, err, ErrArchive, "every archive failure is marked as one")
 				return
 			}
@@ -150,7 +150,7 @@ func TestArchiveRetrieverNoAnswer(t *testing.T) {
 	_, err := (&ArchiveRetriever{BaseURL: base, Timeout: 5 * time.Second}).Retrieve(context.Background(), "https://example.com/a")
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrArchive)
-	assert.ErrorIs(t, err, ErrArchiveUnavailable, "no answer at all may pass")
+	assert.ErrorIs(t, err, ErrUnavailable, "no answer at all may pass")
 }
 
 func TestArchiveRetrieverAnswerStopsPartWay(t *testing.T) {
@@ -168,7 +168,7 @@ func TestArchiveRetrieverAnswerStopsPartWay(t *testing.T) {
 
 	_, err := (&ArchiveRetriever{BaseURL: ts.URL, Timeout: 300 * time.Millisecond}).Retrieve(context.Background(), "https://example.com/a")
 	require.Error(t, err)
-	assert.ErrorIs(t, err, ErrArchiveUnavailable, "a copy cut short by the timeout may come whole later")
+	assert.ErrorIs(t, err, ErrUnavailable, "a copy cut short by the timeout may come whole later")
 }
 
 func TestArchiveRetrieverRedirectLoop(t *testing.T) {
@@ -184,7 +184,7 @@ func TestArchiveRetrieverRedirectLoop(t *testing.T) {
 	_, err := (&ArchiveRetriever{BaseURL: ts.URL, Timeout: 5 * time.Second}).Retrieve(context.Background(), "https://example.com/a")
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrArchive)
-	assert.NotErrorIs(t, err, ErrArchiveUnavailable, "a redirect loop stays a loop when asked again")
+	assert.NotErrorIs(t, err, ErrUnavailable, "a redirect loop stays a loop when asked again")
 }
 
 func TestArchiveRule(t *testing.T) {

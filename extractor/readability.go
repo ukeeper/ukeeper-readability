@@ -133,15 +133,16 @@ func (f *UReadability) useCFFallback(err error) bool {
 }
 
 // retrieveFallback fetches the page through CFRetriever after the default retriever was refused with refusal.
-// a status the target gives Cloudflare's browser is returned as it is; any other Cloudflare failure, such as its
-// own rate limit, returns the original refusal, so the caller still learns the target's status
+// a status the target gives Cloudflare's browser is returned as it is, and so is Cloudflare being unavailable for
+// now (ErrUnavailable), so the caller asks again later; any other Cloudflare failure returns the original refusal,
+// so the caller still learns the target's status
 func (f *UReadability) retrieveFallback(ctx context.Context, reqURL string, refusal error) (*RetrieveResult, error) {
 	log.Printf("[INFO] %v, retrying through Cloudflare Browser Rendering", refusal)
 	result, err := f.CFRetriever.Retrieve(ctx, reqURL)
 	if err == nil {
 		return result, nil
 	}
-	if _, ok := errors.AsType[*TargetStatusError](err); ok {
+	if _, ok := errors.AsType[*TargetStatusError](err); ok || errors.Is(err, ErrUnavailable) {
 		return nil, err
 	}
 	log.Printf("[WARN] cloudflare fallback for %s failed, error=%v", reqURL, err)

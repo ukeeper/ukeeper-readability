@@ -43,7 +43,7 @@ Cloudflare Browser Rendering is useful for JavaScript-heavy pages and sites behi
 
 1. Set `--cf-account-id` and `--cf-api-token` to enable Cloudflare routing.
 2. Either flip the `use_cloudflare` checkbox on individual rules (per-domain, recommended) or set `--cf-route-all` (`CF_ROUTE_ALL=true`) to route every request through Cloudflare.
-3. Optionally set `--cf-fallback` (`CF_FALLBACK=true`) to retry a page through Cloudflare when the direct fetch is refused with 403 or 429, as sites that block server addresses do. Sites that run a bot check challenge Cloudflare's browser too, since Cloudflare marks it as a bot; such a page then answers with the status Cloudflare's browser got. When the Cloudflare request itself fails, for example on its daily limit, the original 403 or 429 is returned.
+3. Optionally set `--cf-fallback` (`CF_FALLBACK=true`) to retry a page through Cloudflare when the direct fetch is refused with 403 or 429, as sites that block server addresses do. Sites that run a bot check challenge Cloudflare's browser too, since Cloudflare marks it as a bot; such a page then answers with the status Cloudflare's browser got. When Cloudflare is unavailable for now (see below), the answer is `503`, so the caller can ask again later; when the Cloudflare request fails in another way, for example on a refused token, the answer is the `424` of the direct fetch, with its 403 or 429 in `target_status`.
 
 A rule with `use_cloudflare` set may leave its content selector empty: it then only routes its domain through Cloudflare, and the page is read by the general parser.
 
@@ -53,7 +53,7 @@ Hacker News item pages (`news.ycombinator.com/item?id=...`) are fetched directly
 
 On Reddit and Hacker News, replies nest at most 8 quotes deep; a deeper reply follows the one it answers at that depth, so a long chain keeps the width of an e-reader page. A rule with a content selector for one of these sites reads the page itself while its selector finds an article; when the selector finds nothing, the site's own code reads the page. A page of such a site that its code cannot read, such as a listing, is read by the general parser.
 
-When Cloudflare credentials are not set, the service uses a standard HTTP client for everything (default). On HTTP 429 (rate limit), or when a page navigates while Cloudflare renders it, the service automatically retries with exponential backoff and respects the `Retry-After` header.
+When Cloudflare credentials are not set, the service uses a standard HTTP client for everything (default). On HTTP 429 (rate limit), or when a page navigates while Cloudflare renders it, the service automatically retries with exponential backoff and respects the `Retry-After` header. When Cloudflare still limits the rate after the retries (`429`), fails on its side (`5xx`) or does not answer in time, `/api/extract` and the legacy parser endpoint answer `503 Service Unavailable` with `{"error": "can't extract content"}`, so a caller can ask again later; other Cloudflare failures answer as before: `400`, or the `424` of the direct fetch when Cloudflare was its fallback.
 
 ### Wayback Machine copies (per rule)
 

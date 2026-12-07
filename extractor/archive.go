@@ -26,10 +26,6 @@ var ErrArchive = errors.New("wayback machine")
 // that answered 200
 var ErrNoArchivedCopy = errors.New("no archived copy")
 
-// ErrArchiveUnavailable is returned, wrapped, by ArchiveRetriever when the Wayback Machine did not serve the request
-// for now: it limited the rate (429), failed on its side (5xx) or did not answer. asking again later may succeed
-var ErrArchiveUnavailable = errors.New("unavailable for now")
-
 const archiveDefaultBaseURL = "https://web.archive.org"
 
 // ArchiveRetriever fetches the newest copy of a page the Wayback Machine took while the page answered 200, for sites
@@ -138,7 +134,7 @@ func withoutTracking(pageURL string) string {
 }
 
 // get fetches u and returns its body, decompressed when the archive serves the stored gzip bytes as they are.
-// an answer other than 200 is an error naming its status, wrapping ErrArchiveUnavailable for 429 and 5xx as for
+// an answer other than 200 is an error naming its status, wrapping ErrUnavailable for 429 and 5xx as for
 // no answer or an answer that stops part way, and an image, PDF or application/octet-stream answer
 // is an error wrapping ErrBinaryContent, before its body is read
 func (a *ArchiveRetriever) get(ctx context.Context, u string) ([]byte, http.Header, error) {
@@ -153,7 +149,7 @@ func (a *ArchiveRetriever) get(ctx context.Context, u string) ([]byte, http.Head
 			_ = resp.Body.Close()
 			return nil, nil, err
 		}
-		return nil, nil, fmt.Errorf("%w: %w", ErrArchiveUnavailable, err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	defer func() {
 		if closeErr := resp.Body.Close(); closeErr != nil {
@@ -161,7 +157,7 @@ func (a *ArchiveRetriever) get(ctx context.Context, u string) ([]byte, http.Head
 		}
 	}()
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
-		return nil, nil, fmt.Errorf("%w: status %d", ErrArchiveUnavailable, resp.StatusCode)
+		return nil, nil, fmt.Errorf("%w: status %d", ErrUnavailable, resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, nil, fmt.Errorf("status %d", resp.StatusCode)
@@ -175,7 +171,7 @@ func (a *ArchiveRetriever) get(ctx context.Context, u string) ([]byte, http.Head
 			return nil, nil, fmt.Errorf("corrupt copy: %w", err)
 		}
 		// the answer stopped part way, as when the client's timeout passes while it is read
-		return nil, nil, fmt.Errorf("%w: %w", ErrArchiveUnavailable, err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	if bytes.HasPrefix(body, []byte{0x1f, 0x8b}) {
 		zr, zerr := gzip.NewReader(bytes.NewReader(body))

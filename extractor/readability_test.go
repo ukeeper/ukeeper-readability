@@ -2,6 +2,7 @@ package extractor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -381,17 +382,18 @@ func TestCFFallback(t *testing.T) {
 	const pageURL = "https://example.com/page"
 
 	tests := []struct {
-		name          string
-		fallback      bool
-		cfConfigured  bool
-		useCloudflare bool
-		httpFn        func(context.Context, string) (*RetrieveResult, error)
-		cfFn          func(context.Context, string) (*RetrieveResult, error)
-		wantTitle     string // title of the extracted page, empty when an error is expected
-		wantCode      int    // TargetStatusError code expected, 0 for another error
-		wantErr       string // substring of the error when wantCode is 0
-		wantHTTPCalls int
-		wantCFCalls   int
+		name            string
+		fallback        bool
+		cfConfigured    bool
+		useCloudflare   bool
+		httpFn          func(context.Context, string) (*RetrieveResult, error)
+		cfFn            func(context.Context, string) (*RetrieveResult, error)
+		wantTitle       string // title of the extracted page, empty when an error is expected
+		wantCode        int    // TargetStatusError code expected, 0 for another error
+		wantErr         string // substring of the error when wantCode is 0
+		wantUnavailable bool   // the error wraps ErrUnavailable
+		wantHTTPCalls   int
+		wantCFCalls     int
 	}{
 		{name: "403 retried through Cloudflare", fallback: true, cfConfigured: true,
 			httpFn: fail(newTargetStatusError(pageURL, 403)), cfFn: page("cf"), wantTitle: "cf", wantHTTPCalls: 1, wantCFCalls: 1},
@@ -411,8 +413,12 @@ func TestCFFallback(t *testing.T) {
 			httpFn: fail(newTargetStatusError(pageURL, 403)), cfFn: fail(newTargetStatusError(pageURL, 503)),
 			wantCode: 503, wantHTTPCalls: 1, wantCFCalls: 1},
 		{name: "Cloudflare's own failure returns the original refusal", fallback: true, cfConfigured: true,
-			httpFn: fail(newTargetStatusError(pageURL, 403)), cfFn: fail(fmt.Errorf("%w: status 429", errCFRateLimited)),
+			httpFn: fail(newTargetStatusError(pageURL, 403)), cfFn: fail(fmt.Errorf("cloudflare API error: status 401")),
 			wantCode: 403, wantHTTPCalls: 1, wantCFCalls: 1},
+		{name: "Cloudflare unavailable for now is returned, so the caller asks again", fallback: true, cfConfigured: true,
+			httpFn:  fail(newTargetStatusError(pageURL, 403)),
+			cfFn:    fail(fmt.Errorf("cloudflare: %w: %w: status 429", ErrUnavailable, errCFRateLimited)),
+			wantErr: "unavailable for now", wantUnavailable: true, wantHTTPCalls: 1, wantCFCalls: 1},
 		{name: "rule routed to Cloudflare is not fetched twice", fallback: true, cfConfigured: true, useCloudflare: true,
 			httpFn: page("http"), cfFn: fail(newTargetStatusError(pageURL, 403)), wantCode: 403, wantCFCalls: 1},
 	}
@@ -438,8 +444,10 @@ func TestCFFallback(t *testing.T) {
 				return
 			}
 			require.Error(t, err)
+			assert.Equal(t, tt.wantUnavailable, errors.Is(err, ErrUnavailable), "unavailable for now: %v", err)
 			if tt.wantCode == 0 {
 				assert.Contains(t, err.Error(), tt.wantErr)
+				assert.NotErrorAs(t, err, new(*TargetStatusError), "a busy Cloudflare is not the target's refusal")
 				return
 			}
 			var statusErr *TargetStatusError
