@@ -69,6 +69,8 @@ Some sites challenge every automated request, Cloudflare's browser included. A r
 
 The extracted article carries `parser`, what read it: `site:reddit` or `site:hackernews` for a site's own code, `rule` for a rule's content selector, `readeck` for the general parser, `readeck-hidden` when the general parser read the page with its hidden elements shown, and `media-only` for a page with no text, only pictures, video or embeds.
 
+It also carries `date_published` and `date_modified`, when the page says its article was published and last modified, in RFC 3339 with the offset the page gives, as `2024-07-29T23:30:00-07:00`; a day stated without a time, or with a time or zone that cannot be read, is given as midnight UTC. They are read from the page's meta tags, its JSON-LD, elements marked as dates of the page's own article, the one with its main heading, and a day in its address (`/2019/11/05/`) unless the page is about an event. A source that states several days, or a date that cannot be right, such as one in the future, is passed over for the next, and a field is left out when none remains. The time a site was built is left out too, where Hexo gives it as the date of a page, or Jekyll does and the page does not show it, and the server's `Last-Modified` header is not used.
+
 When the target page answers with a 4xx or 5xx status (after redirects), nothing is extracted, summarised or stored, and the extraction endpoints answer `424 Failed Dependency` with the status of the page:
 
 ```json

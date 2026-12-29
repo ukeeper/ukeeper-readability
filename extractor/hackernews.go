@@ -79,7 +79,7 @@ func (hackerNews) article(body, pageURL string) (page, finalURL string, ok bool)
 		fmt.Fprintf(&b, `<p><a href="%s">More comments on Hacker News</a></p>`, html.EscapeString(more))
 	}
 	_, _ = b.WriteString("</article>")
-	return articlePage(title, "", b.String()), pageURL, true
+	return articlePage(title, publishedTag(hackerNewsPosted(item)), b.String()), pageURL, true
 }
 
 // hackerNewsMeta is the line above the item, such as "184 points · crhulls · 14 Mar 2024 · 341 comments", leaving out
@@ -110,13 +110,24 @@ func hackerNewsByline(s *goquery.Selection) []string {
 	if user := strings.TrimSpace(s.Find(hackerNewsUser).First().Text()); user != "" {
 		parts = append(parts, user)
 	}
-	// the title holds the time, followed by the Unix time on newer pages
-	if f := strings.Fields(s.Find(".age").First().AttrOr("title", "")); len(f) > 0 {
-		if ts, err := time.Parse("2006-01-02T15:04:05", f[0]); err == nil {
-			parts = append(parts, ts.Format("2 Jan 2006"))
-		}
+	if posted := hackerNewsPosted(s); !posted.IsZero() {
+		parts = append(parts, posted.Format("2 Jan 2006"))
 	}
 	return parts
+}
+
+// hackerNewsPosted is when an item or a comment was posted, in UTC, zero when the page does not say: the title of
+// its age holds the time, followed by the Unix time on newer pages
+func hackerNewsPosted(s *goquery.Selection) time.Time {
+	f := strings.Fields(s.Find(".age").First().AttrOr("title", ""))
+	if len(f) == 0 {
+		return time.Time{}
+	}
+	ts, err := time.Parse("2006-01-02T15:04:05", f[0])
+	if err != nil {
+		return time.Time{}
+	}
+	return ts
 }
 
 // hackerNewsPoll is the list of a poll's options, each with its points, empty for an item that is no poll. the

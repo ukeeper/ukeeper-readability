@@ -178,6 +178,10 @@ type Response struct {
 	ContentType string   `json:"type"`
 	Charset     string   `json:"charset"`
 
+	// when the page says its article was published and last modified, left out when it does not
+	DatePublished time.Time `json:"date_published,omitzero"`
+	DateModified  time.Time `json:"date_modified,omitzero"`
+
 	mediaPrefix string // RetrieveResult.MediaPrefix of the fetched page
 }
 
@@ -314,6 +318,7 @@ func (f *UReadability) parse(ctx context.Context, reqURL, body string, rb *Respo
 		return nil, fmt.Errorf("parse final URL %q: %w", rb.URL, err)
 	}
 	rb.Domain = finalURL.Host
+	rb.DatePublished, rb.DateModified = pageDates(dbody, finalURL, time.Now())
 
 	// readeck has already dropped a heading that repeats the title; taking the title out again would cut it from
 	// the body, so it is taken out only of what the other parsers give
