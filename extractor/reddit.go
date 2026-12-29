@@ -87,8 +87,9 @@ func redditPageURL(pageURL string) string {
 // redditArticle turns a rendered Reddit post page into a page holding one <article>: a line with the community,
 // the author, the date and the counts, the post's picture, video poster or link, its text, and the comments the
 // page shows, each with its replies nested under it. the page keeps the post's og:image and twitter:image for the
-// lead image. permalink is the post's own address, absolute, or empty when the page does not give it. ok is false
-// when the page is not a post page: a listing, such as a community's front page, holds many posts and no comments
+// lead image, and its date. permalink is the post's own address, absolute, or empty when the page does not give it.
+// ok is false when the page is not a post page: a listing, such as a community's front page, holds many posts and no
+// comments
 func redditArticle(body string) (page, permalink string, ok bool) {
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(body))
 	if err != nil {
@@ -125,6 +126,7 @@ func redditArticle(body string) (page, permalink string, ok bool) {
 	_, _ = b.WriteString("</article>")
 
 	var head strings.Builder
+	_, _ = head.WriteString(publishedTag(redditPosted(post)))
 	doc.Find(`meta[property="og:image"], meta[name="twitter:image"]`).Each(func(_ int, m *goquery.Selection) {
 		if h, err := goquery.OuterHtml(m); err == nil {
 			_, _ = head.WriteString(h)
@@ -182,8 +184,8 @@ func redditPostMeta(post *goquery.Selection) string {
 	if author := post.AttrOr("author", ""); author != "" {
 		parts = append(parts, "u/"+author)
 	}
-	if ts, err := time.Parse("2006-01-02T15:04:05.999999-0700", post.AttrOr("created-timestamp", "")); err == nil {
-		parts = append(parts, ts.UTC().Format("2 Jan 2006"))
+	if posted := redditPosted(post); !posted.IsZero() {
+		parts = append(parts, posted.Format("2 Jan 2006"))
 	}
 	if n, err := strconv.Atoi(post.AttrOr("score", "")); err == nil {
 		parts = append(parts, plural(n, "point"))
@@ -192,6 +194,15 @@ func redditPostMeta(post *goquery.Selection) string {
 		parts = append(parts, plural(n, "comment"))
 	}
 	return strings.Join(parts, " · ")
+}
+
+// redditPosted is when the post was made, in UTC, zero when the post does not say
+func redditPosted(post *goquery.Selection) time.Time {
+	ts, err := time.Parse("2006-01-02T15:04:05.999999-0700", post.AttrOr("created-timestamp", ""))
+	if err != nil {
+		return time.Time{}
+	}
+	return ts.UTC()
 }
 
 // redditPostMedia is the post's own picture, the pictures of a gallery, the poster of a video with a link to the

@@ -62,6 +62,8 @@ Optional OpenAI flags, all in the `--openai.*` group: `api-key` / `OPENAI_API_KE
 
 `Response.Parser` (`parser` in the JSON) says what read an article: `site:<name>`, `rule`, `readeck`, `readeck-hidden` or `media-only`, so a book that came out wrong shows which path to fix.
 
+`Response.DatePublished` and `DateModified` (`date_published`, `date_modified`) come from `pageDates` in `extractor/dates.go`, for every parser alike, from the page `parse` gets. A wrong date is worse than none: a source that states several days is passed over, a new source must name the page's own date by its markup, a marked date counts only when it belongs to the article with the page's `h1` or the one marked as its main one (`aroundArticle`), and `Last-Modified` is never one. A site handler passes the item's time through `publishedTag`.
+
 ## Content Extraction Flow
 
 1. Fetch URL via `Retriever` interface (default: HTTP GET with 30s timeout, Safari user-agent, follows redirects; optional: Cloudflare Browser Rendering for JS-heavy sites). A 4xx/5xx from the target (HTTP status after redirects, or `meta.status` from Cloudflare) is returned as `*extractor.TargetStatusError`; API handlers answer 424 with `{"error", "target_status"}` via `sendTargetStatusError` in `rest/server.go`. When the Wayback Machine or Cloudflare itself is unavailable for now (429 after Cloudflare's retries, 5xx, no answer or an answer cut short), the error wraps `extractor.ErrUnavailable`, which `extractErrorStatus` answers with 503 so the caller asks again; `retrieveFallback` returns it in place of the original refusal. The HTTP retriever also refuses an image, PDF or `application/octet-stream` answer before reading the body, with an error wrapping `extractor.ErrBinaryContent`

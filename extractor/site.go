@@ -5,6 +5,7 @@ import (
 	"html"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/PuerkitoBio/goquery"
 
@@ -24,9 +25,10 @@ type site interface {
 	fetchURL(pageURL string) string
 	// browser reports whether the site's pages are always fetched through CFRetriever when it is set
 	browser() bool
-	// article turns the fetched page into a page holding a <title> and one <article>; finalURL is the address
-	// the article's links resolve against, pageURL unless the page names a better one. ok is false when the page
-	// is not one article can read, and the page is then parsed as any other
+	// article turns the fetched page into a page holding a <title>, the date in a meta tag (publishedTag) when the
+	// site gives one, and one <article>; finalURL is the address the article's links resolve against, pageURL unless
+	// the page names a better one. ok is false when the page is not one article can read, and the page is then
+	// parsed as any other
 	article(body, pageURL string) (page, finalURL string, ok bool)
 }
 
@@ -197,6 +199,14 @@ var keptTextAttrs = func() map[string]bool {
 	}
 	return m
 }()
+
+// publishedTag is the meta tag that says when the item was posted, for the head of articlePage, empty for no time
+func publishedTag(posted time.Time) string {
+	if posted.IsZero() {
+		return ""
+	}
+	return `<meta property="` + metaPublished + `" content="` + posted.UTC().Format(time.RFC3339) + `"/>`
+}
 
 // articlePage is a page with the title, the meta tags of head, which hold the page's own pictures, and the article
 func articlePage(title, head, article string) string {
