@@ -311,7 +311,8 @@ func (f *UReadability) parse(ctx context.Context, reqURL, body string, rb *Respo
 		return nil, err
 	}
 
-	rb.Title = dbody.Find("title").First().Text()
+	// the same white space getText collapses, so it finds the title in the text
+	rb.Title = strings.TrimSpace(reSpaces.ReplaceAllString(dbody.Find("title").First().Text(), " "))
 
 	finalURL, err := url.Parse(rb.URL)
 	if err != nil {
