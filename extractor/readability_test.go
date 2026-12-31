@@ -901,6 +901,17 @@ func TestParseByRuleKeepsMediaOnlyMatch(t *testing.T) {
 	}
 }
 
+func TestParseTitleWhiteSpace(t *testing.T) {
+	const page = "<html><head><title>\n    A title\n  in&nbsp;two lines\t</title></head><body><div class=\"post\">" +
+		"<h1>A title in&nbsp;two\nlines</h1><p>The text.</p></div></body></html>"
+	f := &UReadability{TimeOut: time.Second, SnippetSize: 200}
+	rb, err := f.parse(context.Background(), "https://example.com/a", page, &Response{URL: "https://example.com/a"},
+		&datastore.Rule{Content: ".post"}, "")
+	require.NoError(t, err)
+	assert.Equal(t, "A title in\u00a0two lines", rb.Title)
+	assert.Equal(t, "The text.", rb.Content, "the heading that repeats the title is taken out")
+}
+
 func TestParseByRuleFallsBackOnEmptyMatch(t *testing.T) {
 	f := &UReadability{TimeOut: time.Second, SnippetSize: 200}
 	paragraph := strings.Repeat("This paragraph is long enough, with commas, to be taken as the article body. ", 20)
