@@ -182,6 +182,7 @@ var updateGolden = flag.Bool("update", false, "rewrite the expected articles und
 var siteCaseURL = map[string]string{
 	"reddit":     "https://www.reddit.com/r/testsub/comments/abc123/testing_the_converter/",
 	"hackernews": "https://news.ycombinator.com/item?id=100",
+	"discourse":  "https://forum.example.org/t/testing-the-converter-with-a-topic/100",
 }
 
 // TestSiteGolden compares the article each site makes from each page under testdata/sites/<site>/<case>.html with
@@ -189,26 +190,21 @@ var siteCaseURL = map[string]string{
 func TestSiteGolden(t *testing.T) {
 	pages, err := filepath.Glob("testdata/sites/*/*.html")
 	require.NoError(t, err)
-	cases := 0
+	covered := map[string]bool{}
 	for _, path := range pages {
 		if strings.HasSuffix(path, ".golden.html") {
 			continue
 		}
-		cases++
 		name := filepath.Base(filepath.Dir(path))
+		covered[name] = true
 		t.Run(name+"/"+filepath.Base(path), func(t *testing.T) {
-			var s site
-			for _, known := range sites {
-				if known.name() == name {
-					s = known
-				}
-			}
-			require.NotNil(t, s, "testdata/sites/%s names no site", name)
 			pageURL, ok := siteCaseURL[name]
 			require.True(t, ok, "no address for the cases of %s", name)
-			require.True(t, s.match(pageURL))
 			body, err := os.ReadFile(path)
 			require.NoError(t, err)
+			s := makerFor(pageURL, nil, string(body))
+			require.NotNil(t, s, "no code reads the page")
+			require.Equal(t, name, s.name())
 			article, _, ok := s.article(string(body), pageURL)
 			require.True(t, ok)
 
@@ -221,5 +217,5 @@ func TestSiteGolden(t *testing.T) {
 			assert.Equal(t, strings.TrimSuffix(string(want), "\n"), article)
 		})
 	}
-	assert.GreaterOrEqual(t, cases, len(sites), "every site has a case")
+	assert.Len(t, covered, len(sites)+1, "every site and Discourse have a case")
 }
