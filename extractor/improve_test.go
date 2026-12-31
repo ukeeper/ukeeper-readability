@@ -132,6 +132,19 @@ func TestSuggestRule(t *testing.T) {
 		assert.NotContains(t, prompt, "tracking", "script text is not part of the outline")
 	})
 
+	t.Run("Discourse forums are left to their own code", func(t *testing.T) {
+		client := &mocks.OpenAIClientMock{CreateChatCompletionFunc: answer(jsonSelector("div"))}
+		rules := rulesStore()
+		r := newSuggester(client, rules)
+		r.Retriever = &RetrieverMock{RetrieveFunc: func(_ context.Context, reqURL string) (*RetrieveResult, error) {
+			return &RetrieveResult{Body: []byte(`<html><head><meta name="generator" content="Discourse 2027.1.0-latest"></head>` +
+				`<body><p>a list of topics</p></body></html>`), URL: reqURL, Header: http.Header{}}, nil
+		}}
+		_, err := r.SuggestRule(context.Background(), "https://forum.example.org/latest")
+		require.ErrorIs(t, err, ErrNoSelector)
+		assert.Empty(t, client.CreateChatCompletionCalls())
+		assert.Empty(t, rules.SaveIfAbsentCalls())
+	})
 	t.Run("Reddit post pages are left to the converter", func(t *testing.T) {
 		client := &mocks.OpenAIClientMock{CreateChatCompletionFunc: answer(jsonSelector("div.copy"))}
 		post := &RetrieverMock{RetrieveFunc: func(_ context.Context, reqURL string) (*RetrieveResult, error) {

@@ -12,11 +12,21 @@ import (
 	"github.com/ukeeper/ukeeper-readability/datastore"
 )
 
-// site is a website whose pages readeck cannot read, such as a discussion of nested comments, and which code of
-// its own turns into an article instead. a rule with a selector for the page still decides how the page is read
-type site interface {
-	// name is the site's name in Response.Parser and the log, as "reddit"
+// articleMaker is code that turns a page readeck cannot read, such as a discussion of nested comments, into an
+// article. a rule with a selector for the page still decides how the page is read
+type articleMaker interface {
+	// name is the name of the site or the software in Response.Parser and the log, as "reddit"
 	name() string
+	// article turns the fetched page into a page holding a <title>, the date in a meta tag (publishedTag) when the
+	// site gives one, and one <article>; finalURL is the address the article's links resolve against, pageURL unless
+	// the page names a better one. ok is false when the page is not one article can read, and the page is then
+	// parsed as any other
+	article(body, pageURL string) (page, finalURL string, ok bool)
+}
+
+// site is a website with code of its own, known by the address of the page
+type site interface {
+	articleMaker
 	// owns reports whether the host is the site's, whatever page of it the URL names
 	owns(host string) bool
 	// match reports whether the URL is a page the site's code reads
@@ -25,11 +35,6 @@ type site interface {
 	fetchURL(pageURL string) string
 	// browser reports whether the site's pages are always fetched through CFRetriever when it is set
 	browser() bool
-	// article turns the fetched page into a page holding a <title>, the date in a meta tag (publishedTag) when the
-	// site gives one, and one <article>; finalURL is the address the article's links resolve against, pageURL unless
-	// the page names a better one. ok is false when the page is not one article can read, and the page is then
-	// parsed as any other
-	article(body, pageURL string) (page, finalURL string, ok bool)
 }
 
 // sites are the websites with code of their own
@@ -41,6 +46,21 @@ func siteFor(pageURL string) site {
 		if s.match(pageURL) {
 			return s
 		}
+	}
+	return nil
+}
+
+// makerFor is the code that reads the page: that of the site of its final URL, else of the site it was requested from,
+// else that of the software the page is made with; nil for any other page
+func makerFor(finalURL string, requested site, body string) articleMaker {
+	if s := siteFor(finalURL); s != nil {
+		return s
+	}
+	if requested != nil {
+		return requested
+	}
+	if forum := (discourse{}); forum.reads(body) {
+		return forum
 	}
 	return nil
 }
@@ -61,8 +81,8 @@ func siteOwning(pageURL string) site {
 }
 
 // siteArticleRule reads the article a site makes; parse leaves the title in its text, since the article does not
-// repeat the title
-var siteArticleRule = &datastore.Rule{Enabled: true, Content: "article"}
+// repeat the title. an article element inside it, as in the preview of a link, is part of it
+var siteArticleRule = &datastore.Rule{Enabled: true, Content: "body > article"}
 
 // hasSelector reports whether the rule says how to read the page with a selector of its own
 func hasSelector(rule *datastore.Rule) bool {

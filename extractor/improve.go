@@ -88,7 +88,7 @@ func (f *UReadability) SuggestRule(ctx context.Context, reqURL string) (*Suggest
 	if err != nil {
 		return nil, err
 	}
-	if siteOwning(rb.URL) != nil {
+	if siteOwning(rb.URL) != nil || discourseDoc(body) != nil {
 		return nil, errSiteCode
 	}
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(body))

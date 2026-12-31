@@ -253,16 +253,13 @@ func (f *UReadability) extractWithRules(ctx context.Context, reqURL string, rule
 	return f.parse(ctx, reqURL, body, rb, rule, parser)
 }
 
-// siteArticle turns a fetched page of a site with code of its own, by the final URL or else the request URL, into
-// the article the site makes, with the rule that reads it and the parser name "site:<name>". a rule with a selector
+// siteArticle turns a fetched page of a site with code of its own, or of a Discourse forum, as makerFor tells, into
+// the article that code makes, with the rule that reads it and the parser name "site:<name>". a rule with a selector
 // reads the page itself while its selector finds an article; when it does not, the site's code reads the page. a
 // page the site's code cannot read goes to the general parser with a warning. rb.URL takes the address the site
 // gives for the article. other pages are returned as they are, with no parser name
 func (f *UReadability) siteArticle(p fetchPlan, rb *Response, body string, rule *datastore.Rule) (page string, read *datastore.Rule, parser string) {
-	s := siteFor(rb.URL)
-	if s == nil {
-		s = p.site
-	}
+	s := makerFor(rb.URL, p.site, body)
 	if s == nil {
 		return body, rule, ""
 	}
