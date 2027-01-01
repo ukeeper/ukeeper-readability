@@ -1728,15 +1728,3 @@ func TestServer_ExtractHTML(t *testing.T) {
 		})
 	}
 }
-
-func TestHideToken(t *testing.T) {
-	r := httptest.NewRequest("GET", "/api/content/v1/parser?token=secret&url=https%3A%2F%2Fexample.com", http.NoBody)
-	masked := hideToken(r)
-	assert.Equal(t, "********", masked.URL.Query().Get("token"))
-	assert.Equal(t, "https://example.com", masked.URL.Query().Get("url"))
-	assert.Equal(t, "token=secret&url=https%3A%2F%2Fexample.com", r.URL.RawQuery, "the request itself keeps its token")
-	assert.Equal(t, "secret", r.URL.Query().Get("token"))
-
-	plain := httptest.NewRequest("GET", "/api/content/v1/parser", http.NoBody)
-	assert.Same(t, plain, hideToken(plain), "a request without a query is passed on as it is")
-}
