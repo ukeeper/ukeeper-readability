@@ -1694,6 +1694,8 @@ func TestServer_ExtractHTML(t *testing.T) {
 		var buf safeBuffer
 		lgr.Setup(lgr.Out(&buf), lgr.Err(&buf))
 		defer lgr.Setup()
+		ts, _ := startupT(t) // a server of its own: the router keeps the logger set up at its first request
+		defer ts.Close()
 		// the marker is in a field nothing else reads, so only the request logger can write it
 		resp, err := post(t, ts.URL+"/api/extract", `{"url": "http://bad_url/", "note": "logged-body-marker"}`)
 		require.NoError(t, err)
